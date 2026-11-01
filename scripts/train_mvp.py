@@ -51,6 +51,11 @@ def main():
             f"Market favorite top-1:    "
             f"{m['top1_market_count']}/{m['n_races']} = {m['top1_market']:.3f}"
         )
+        if m.get("top1_no_odds") is not None:
+            print(
+                f"Top-1 utan aktuella odds: "
+                f"{m['top1_no_odds_count']}/{m['n_races']} = {m['top1_no_odds']:.3f}"
+            )
 
     last_race = result.df_te["race_id"].iloc[-1]
     g = result.df_te[result.df_te["race_id"] == last_race].copy()

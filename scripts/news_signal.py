@@ -83,6 +83,15 @@ class NewsSignal:
     adjustments: dict[str, float] = field(default_factory=dict)
     flags: tuple[str, ...] = ()
     note: str = ""
+    failed: bool = False
+    warning: str = ""
+
+
+NEWS_FAILURE_WARNING = (
+    "VARNING: nyhetsinhämtningen misslyckades "
+    "(ingen träff, DuckDuckGo blockerad eller otillgänglig). "
+    "Inga nyhetsjusteringar är gjorda."
+)
 
 
 def _search(query: str) -> list[NewsItem]:
@@ -160,11 +169,9 @@ def gather_news(
         return NewsSignal(
             queried=True,
             items=(),
-            note=(
-                "nätsökning misslyckades för alla frågor (ingen uppkoppling, "
-                "DuckDuckGo blockerad, eller HTML-formatet ändrat) — "
-                "fortsätter utan nyhetsjustering."
-            ),
+            note=NEWS_FAILURE_WARNING,
+            failed=True,
+            warning=NEWS_FAILURE_WARNING,
         )
 
     adjustments: dict[str, float] = {}

@@ -32,6 +32,7 @@ FEATURES = [
     "distance_form",
     "market_implied_prob",
     "market_share_pool",
+    "market_share_missing",
     "post_position",
     "post_position_share",
     "field_size",
@@ -52,6 +53,15 @@ FEATURES = [
     "sex_stallion",
     "sex_gelding",
 ]
+
+# Aktuella loppodds och poolandel. Historiska snittodds (avg_odds_last5) ingår
+# fortfarande i varianten utan aktuella odds.
+CURRENT_ODDS_FEATURES = (
+    "market_implied_prob",
+    "market_share_pool",
+    "market_share_missing",
+)
+NO_CURRENT_ODDS_FEATURES = [name for name in FEATURES if name not in CURRENT_ODDS_FEATURES]
 
 # Fast = hårt underlag, Heavy/Soft = tungt. Siffran är en grov ordinal skala
 # (lägre = snabbare bana) så trädmodellen får ett meningsfullt numeriskt
@@ -116,6 +126,8 @@ class MvpResult:
     race_picks: pd.DataFrame = field(default_factory=pd.DataFrame)
     calibration_curve: list[dict[str, Any]] = field(default_factory=list)
     calibrator: IsotonicRegression | None = None
+    fitted: "FittedMvp | None" = None
+    fitted_no_odds: "FittedMvp | None" = None
 
 
 def load_starters(path: Path | None = None) -> pd.DataFrame:
@@ -257,42 +269,32 @@ def run_mvp(path: Path | None = None) -> MvpResult:
     """Träna HistGradientBoosting med samma hyperparametrar som CLI-MVP:t."""
     data_path = Path(path) if path else DATA
     df = load_starters(data_path)
-    X, y = prepare_xy(df)
+    y = df["won"].astype(int)
     train_mask, test_mask, cut_date = time_split(df)
-
-    Xtr, ytr = X[train_mask], y[train_mask]
-    Xte, yte = X[test_mask], y[test_mask]
     df_te = df[test_mask].copy()
+    yte = y[test_mask]
 
-    # Recency-vikt relativt cut_date (INTE "idag") så att tidsplit-utvärderingen
-    # är reproducerbar oavsett när den körs: träningsraderna strax före
-    # cut_date väger mer än de äldsta, som om vi faktiskt stod vid cut_date.
-    train_weights = recency_weights(df.loc[train_mask, "date"], reference_date=cut_date)
-
-    clf = new_classifier()
-    clf.fit(Xtr, ytr, sample_weight=train_weights)
-    proba = clf.predict_proba(Xte)[:, 1]
+    # Samma modellobjekt scorar live och bär kalibratorn. Den är tränad på
+    # tiden före cut_date; holdouten används bara till kalibrering och mått.
+    fitted, proba = _train_split_model(df, y, train_mask, test_mask, FEATURES, cut_date)
+    fitted_no_odds, proba_no_odds = _train_split_model(
+        df, y, train_mask, test_mask, NO_CURRENT_ODDS_FEATURES, cut_date
+    )
     pred = (proba >= 0.5).astype(int)
-
-    # Kalibrera på SAMMA tidsplit-holdout: det är de mest nyligen avslutade
-    # loppen modellen ännu inte tränats på, dvs. precis vad en
-    # prediktion-mot-utfall-feedbackloop ska jämföra mot. Isotonic är monoton
-    # och parameterfri nog för de datamängder vi har (tiotusental rader).
-    calibrator = IsotonicRegression(out_of_bounds="clip")
-    calibrator.fit(proba, yte.to_numpy())
+    calibrator = fitted.calibrator
     calibration_curve, calibration_ece = calibration_curve_ece(proba, yte)
-    calibrated_proba = calibrator.predict(proba)
+    calibrated_proba = apply_calibrator(calibrator, proba)
 
     metrics: dict[str, Any] = {
         "log_loss": float(log_loss(yte, proba)),
         "brier": float(brier_score_loss(yte, proba)),
         "accuracy_0_5": float(accuracy_score(yte, pred)),
         "calibration_ece": float(calibration_ece),
-        "calibrated_log_loss": float(log_loss(yte, calibrated_proba)),
+        "calibrated_log_loss": float(log_loss(yte, np.clip(calibrated_proba, 1e-6, 1 - 1e-6))),
         "calibrated_brier": float(brier_score_loss(yte, calibrated_proba)),
         "n_total": int(len(df)),
-        "n_train": int(len(Xtr)),
-        "n_test": int(len(Xte)),
+        "n_train": int(train_mask.sum()),
+        "n_test": int(test_mask.sum()),
         "cut_date": str(pd.Timestamp(cut_date).date()),
         "data_path": str(data_path),
     }
@@ -311,7 +313,7 @@ def run_mvp(path: Path | None = None) -> MvpResult:
         changed = pd.to_numeric(df["trainer_change"], errors="coerce").fillna(0)
         metrics["trainer_change_rate"] = float((changed == 1).mean())
 
-    proba_s = pd.Series(proba, index=Xte.index)
+    proba_s = pd.Series(proba, index=df_te.index)
     top1_ok = 0
     m_ok = 0
     n_races = 0
@@ -348,6 +350,13 @@ def run_mvp(path: Path | None = None) -> MvpResult:
     metrics["top1_market"] = m_ok / n_races if n_races else None
     metrics["top1_model_count"] = top1_ok
     metrics["top1_market_count"] = m_ok
+    no_odds_s = pd.Series(proba_no_odds, index=df_te.index)
+    no_ok = 0
+    for _, g in df_te.groupby("race_id", sort=False):
+        no_pick = no_odds_s.loc[g.index].idxmax()
+        no_ok += int(df.loc[no_pick, "won"] == 1)
+    metrics["top1_no_odds"] = no_ok / n_races if n_races else None
+    metrics["top1_no_odds_count"] = no_ok
 
     df_te = df_te.copy()
     df_te["model_p"] = proba_s.loc[df_te.index].values
@@ -366,37 +375,86 @@ def run_mvp(path: Path | None = None) -> MvpResult:
         proba=proba,
         yte=yte,
         cut_date=cut_date,
-        n_train=int(len(Xtr)),
-        n_test=int(len(Xte)),
+        n_train=int(train_mask.sum()),
+        n_test=int(test_mask.sum()),
         metrics=metrics,
         feature_importance=fi,
         race_picks=race_picks,
         calibration_curve=calibration_curve,
         calibrator=calibrator,
+        fitted=fitted,
+        fitted_no_odds=fitted_no_odds,
     )
 
 
 @dataclass
 class FittedMvp:
-    """Modell tränad på hela historiken, för att poängsätta en kommande omgång."""
+    """Modell som både utvärderas och används för live-scoring.
+
+    Kalibratorn är tränad på samma clf:s holdout-prediktioner. columns är
+    feature-ordningen clf såg vid fit.
+    """
 
     clf: HistGradientBoostingClassifier
     medians: pd.Series
     n_rows: int
     calibrator: IsotonicRegression | None = None
+    columns: tuple[str, ...] = tuple(FEATURES)
+
+
+def apply_calibrator(calibrator: IsotonicRegression | None, raw) -> np.ndarray:
+    """Kalibrera råa sannolikheter utan att klippa dem till 1.
+
+    Isotonic med out_of_bounds='clip' satte allt över holdoutens högsta råvärde
+    till kalibratorns topp, som ofta är 1.0. Utanför spannet, och när
+    kalibratorn själv svarar 1.0 för ett lägre råvärde, behålls råvärdet.
+    """
+    raw_arr = np.asarray(raw, dtype=float)
+    if calibrator is None or raw_arr.size == 0:
+        return raw_arr.copy()
+    calibrated = np.asarray(calibrator.predict(raw_arr), dtype=float)
+    out = np.where(np.isnan(calibrated), raw_arr, calibrated)
+    saturated = out >= 1.0 - 1e-12
+    out = np.where(saturated & (raw_arr < 1.0), raw_arr, out)
+    return out
+
+
+def _train_split_model(
+    df: pd.DataFrame,
+    y: pd.Series,
+    train_mask: pd.Series,
+    test_mask: pd.Series,
+    columns: list[str],
+    cut_date,
+) -> tuple[FittedMvp, np.ndarray]:
+    """Träna en modell på tidsplitens träningsdel och kalibrera den på holdouten."""
+    X, medians = feature_matrix(df)
+    cols = list(columns)
+    weights = recency_weights(df.loc[train_mask, "date"], reference_date=cut_date)
+    clf = new_classifier()
+    clf.fit(X.loc[train_mask, cols], y.loc[train_mask].astype(int), sample_weight=weights)
+    raw_te = clf.predict_proba(X.loc[test_mask, cols])[:, 1]
+    y_te = y.loc[test_mask].astype(int).to_numpy()
+    calibrator = None
+    if len(raw_te) > 1 and len(np.unique(y_te)) > 1:
+        calibrator = IsotonicRegression(out_of_bounds="nan")
+        calibrator.fit(raw_te, y_te)
+    fitted = FittedMvp(
+        clf=clf,
+        medians=medians,
+        n_rows=int(train_mask.sum()),
+        calibrator=calibrator,
+        columns=tuple(cols),
+    )
+    return fitted, raw_te
 
 
 def fit_full(df: pd.DataFrame, calibrator: IsotonicRegression | None = None) -> FittedMvp:
-    """Träna på alla rader med känd vinst (live-scoring, inte tidsplit).
+    """Träna på alla rader med känd vinst.
 
-    sample_weight: recency relativt den senaste kända starten i datan (inte
-    "idag" via systemklockan, så körningar är reproducerbara givet samma CSV).
-    calibrator: isotonic-kalibreraren från run_mvp():s tidsplit-holdout — det
-    är löpande "prediktion vs utfall"-återkopplingen. Den är fit på RAW
-    model_p från tidsplit-modellen, men den fulla modellen (tränad på allt,
-    inklusive holdout-perioden) ger nästan identisk sannolikhetsskala, så vi
-    återanvänder samma kalibreringsfunktion istället för att kräva en egen
-    holdout ur den fulla träningen (vilket skulle slösa bort färsk data).
+    Live-scoring använder inte den här funktionen. predict_live tar
+    run_mvp().fitted, så kalibratorn och modellen är samma objekt.
+    En kalibrator från en annan modell ska inte skickas in.
     """
     trainable = df.dropna(subset=["won"]).copy()
     trainable["won"] = trainable["won"].astype(int)
@@ -423,9 +481,10 @@ def score_starters(fitted: FittedMvp, df: pd.DataFrame) -> pd.DataFrame:
     """
     out = df.copy()
     X, _medians = feature_matrix(out, fitted.medians)
-    raw = fitted.clf.predict_proba(X)[:, 1]
+    cols = list(fitted.columns) if fitted.columns else list(FEATURES)
+    raw = fitted.clf.predict_proba(X[cols])[:, 1]
     out["model_p_raw"] = raw
-    out["model_p"] = fitted.calibrator.predict(raw) if fitted.calibrator is not None else raw
+    out["model_p"] = apply_calibrator(fitted.calibrator, raw)
     if "market_implied_prob" in out.columns:
         market = pd.to_numeric(out["market_implied_prob"], errors="coerce")
     else:
