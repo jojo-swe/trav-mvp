@@ -31,20 +31,25 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from fetch_atg_sample import (  # noqa: E402
+    GAME_TYPES,
     HISTORY_CSV,
     LIVE_DIR,
+    LIVE_GAME_TYPES,
     STOCKHOLM,
     apply_history,
+    assess_card,
+    combo_odds_table,
     discover_vgame,
     fetch_game,
     history_from_csv,
+    normalize_game_type,
     rows_from_game,
     save_live_payloads,
     stockholm_today,
 )
-from mvp_core import fit_full, load_starters, run_mvp, score_starters  # noqa: E402
+from mvp_core import run_mvp, score_starters  # noqa: E402
 from news_signal import gather_news  # noqa: E402
-from decision_layer import RowCandidate, decide  # noqa: E402
+from decision_layer import RowCandidate, decide, source_text  # noqa: E402
 
 DISCLAIMER = (
     "Personlig analys, inte finansiell rådgivning och inte speltips. "
@@ -85,6 +90,9 @@ def _horse_bits(row: pd.Series) -> dict:
         "horse_name": row["horse_name"],
         "trainer_name": row.get("trainer_name") or "",
         "model_p": _num(row["model_p"], 4),
+        "model_p_raw": _num(row.get("model_p_raw"), 4),
+        "model_p_no_odds": _num(row.get("model_p_no_odds"), 4),
+        "model_p_no_odds_raw": _num(row.get("model_p_no_odds_raw"), 4),
         "market_p": _num(row["market_p"], 4),
         "value": _num(row["value"], 3),
         "trainer_change": None if pd.isna(row.get("trainer_change")) else int(row["trainer_change"]),
@@ -107,36 +115,85 @@ def _rank(frame: pd.DataFrame, column: str) -> pd.DataFrame:
     ).drop(columns="_key")
 
 
-def _coupon(numbers: list[list[int]]) -> str:
+def _coupon(picks: list[tuple[int, list[int]]]) -> str:
+    """Avdelning och startnummer, t.ex. 1:3-2:4/7-3:1."""
     parts = []
-    for group in numbers:
-        parts.append("/".join(str(number) for number in group))
+    for leg, numbers in picks:
+        horses = "/".join(str(number) for number in numbers)
+        parts.append(f"{int(leg)}:{horses}")
     return "-".join(parts)
 
 
-def build_suggestion(scored: pd.DataFrame) -> dict:
-    """Enkelrad, reserver och ett litet favorit+value-system."""
+def _leg_coupon(legs: list[int], numbers: list[int]) -> str:
+    return _coupon([(leg, [number]) for leg, number in zip(legs, numbers)])
+
+
+def _combo_value(joint: float, odds: float | None) -> float | None:
+    if odds is None or odds <= 1:
+        return None
+    return joint * odds
+
+
+def _apply_combo_values(prepared: list[tuple[int, pd.DataFrame]], combo_odds: dict) -> list[tuple[int, pd.DataFrame]]:
+    """DD/LD: value mot kombinationsodds, givet spiken i den andra avdelningen."""
+    if len(prepared) != 2 or not combo_odds:
+        return prepared
+    spik_by_leg = {
+        leg: _rank(group, "model_p").iloc[0] for leg, group in prepared
+    }
+    first, second = (leg for leg, _ in prepared)
+    updated = []
+    for leg, group in prepared:
+        other = second if leg == first else first
+        other_spik = spik_by_leg[other]
+        values = []
+        for _, row in group.iterrows():
+            if leg == first:
+                pair = (int(row["start_number"]), int(other_spik["start_number"]))
+            else:
+                pair = (int(other_spik["start_number"]), int(row["start_number"]))
+            joint = float(row["model_p"]) * float(other_spik["model_p"])
+            values.append(_combo_value(joint, combo_odds.get(pair)))
+        group = group.copy()
+        group["value"] = values
+        updated.append((leg, group))
+    return updated
+
+
+def build_suggestion(scored: pd.DataFrame, combo_odds: dict | None = None) -> dict:
+    """Enkelrad, reserver och ett litet favorit+value-system.
+
+    Kuponger skrivs som avdelning:startnummer, till exempel 1:3-2:4/7.
+    """
     legs = []
-    spik_numbers: list[list[int]] = []
+    spik_picks: list[tuple[int, list[int]]] = []
     value_numbers: list[int] = []
     market_numbers: list[int] = []
+    no_odds_numbers: list[int] = []
     system_groups: list[list[int]] = []
+    leg_ids: list[int] = []
 
     order = (
         scored[["leg", "race_id"]]
         .drop_duplicates()
         .sort_values("leg")
     )
-    for _, key in order.iterrows():
-        group = scored[scored["race_id"] == key["race_id"]].copy()
+    prepared = [
+        (int(key["leg"]), scored[scored["race_id"] == key["race_id"]].copy())
+        for _, key in order.iterrows()
+    ]
+    prepared = _apply_combo_values(prepared, combo_odds or {})
+    for leg, group in prepared:
         by_model = _rank(group, "model_p")
         by_value = _rank(group, "value")
         by_market = _rank(group, "market_p")
+        by_no_odds = _rank(group, "model_p_no_odds") if "model_p_no_odds" in group.columns else by_model
         spik = by_model.iloc[0]
         reserves = by_model.iloc[1:3]
         contenders = by_model.head(3)
         value_pick = _rank(contenders, "value").iloc[0]
         market_pick = by_market.iloc[0]
+        no_odds_pick = by_no_odds.iloc[0]
         spik_value = _num(spik["value"], 6) or 0.0
         value_value = _num(value_pick["value"], 6)
         gardera = (
@@ -154,14 +211,16 @@ def build_suggestion(scored: pd.DataFrame) -> dict:
         group_numbers = [int(spik["start_number"])]
         if gardera:
             group_numbers.append(int(value_pick["start_number"]))
-        spik_numbers.append([int(spik["start_number"])])
+        leg_ids.append(leg)
+        spik_picks.append((leg, [int(spik["start_number"])]))
         value_numbers.append(int(value_pick["start_number"]))
         market_numbers.append(int(market_pick["start_number"]))
+        no_odds_numbers.append(int(no_odds_pick["start_number"]))
         system_groups.append(group_numbers)
         head = group.iloc[0]
         legs.append(
             {
-                "leg": int(key["leg"]),
+                "leg": leg,
                 "race_id": head["race_id"],
                 "race_name": head.get("race_name") or "",
                 "track_name": head.get("track_name") or "",
@@ -174,20 +233,48 @@ def build_suggestion(scored: pd.DataFrame) -> dict:
                 "reserves": [_horse_bits(row) for _, row in reserves.iterrows()],
                 "value_pick": _horse_bits(value_pick),
                 "market_pick": _horse_bits(market_pick),
+                "no_odds_pick": _horse_bits(no_odds_pick),
                 "by_model_p": [_horse_bits(row) for _, row in by_model.head(5).iterrows()],
                 "by_value": [_horse_bits(row) for _, row in by_value.head(3).iterrows()],
             }
         )
 
     expanded = list(product(*system_groups))
+    combo = None
+    if combo_odds and len(leg_ids) == 2:
+        spik_a = spik_picks[0][1][0]
+        spik_b = spik_picks[1][1][0]
+        pair = (spik_a, spik_b)
+        odds = combo_odds.get(pair)
+        if odds:
+            p_a = next(leg["spik"]["model_p"] for leg in legs if leg["leg"] == leg_ids[0])
+            p_b = next(leg["spik"]["model_p"] for leg in legs if leg["leg"] == leg_ids[1])
+            joint = float(p_a) * float(p_b)
+            combo = {
+                "pair": list(pair),
+                "odds": odds,
+                "value": _combo_value(joint, odds),
+            }
+    differ = [
+        leg
+        for leg, no_n, mkt_n in zip(leg_ids, no_odds_numbers, market_numbers)
+        if no_n != mkt_n
+    ]
     return {
         "legs": legs,
-        "enkelrad": _coupon(spik_numbers),
-        "value_rad": "-".join(str(number) for number in value_numbers),
-        "marknad_rad": "-".join(str(number) for number in market_numbers),
-        "system_notation": _coupon(system_groups),
-        "system_rows": ["-".join(str(number) for number in row) for row in expanded],
+        "enkelrad": _coupon(spik_picks),
+        "value_rad": _leg_coupon(leg_ids, value_numbers),
+        "marknad_rad": _leg_coupon(leg_ids, market_numbers),
+        "no_odds_rad": _leg_coupon(leg_ids, no_odds_numbers),
+        "no_odds_diff_legs": differ,
+        "system_notation": _coupon(
+            [(leg, numbers) for leg, numbers in zip(leg_ids, system_groups)]
+        ),
+        "system_rows": [
+            _leg_coupon(leg_ids, list(row)) for row in expanded
+        ],
         "n_system_rows": len(expanded),
+        "combo": combo,
     }
 
 
@@ -305,7 +392,9 @@ def rank_candidate_rows(scored: pd.DataFrame, max_rows: int = 50, per_leg: int =
     """
     order = scored[["leg", "race_id"]].drop_duplicates().sort_values("leg")
     leg_candidates: list[list[tuple[int, float, str]]] = []
+    leg_ids: list[int] = []
     for _, key in order.iterrows():
+        leg_ids.append(int(key["leg"]))
         group = scored[scored["race_id"] == key["race_id"]].copy()
         ranked_group = _rank(group, "model_p").head(max(per_leg, 1))
         cands = [
@@ -343,7 +432,7 @@ def rank_candidate_rows(scored: pd.DataFrame, max_rows: int = 50, per_leg: int =
         results.append(
             {
                 "numbers": numbers,
-                "coupon": "-".join(str(n) for n in numbers),
+                "coupon": _leg_coupon(leg_ids, numbers),
                 "horse_names": names,
                 "combined_probability": math.exp(score),
                 "log_score": score,
@@ -391,12 +480,20 @@ def render_report(
     lines = [
         DISCLAIMER,
         "",
+    ]
+    if getattr(news, "failed", False) and getattr(news, "warning", ""):
+        lines.append(news.warning)
+        lines.append("")
+    lines += [
         f"Spel: {game_type}  {game_id}",
         f"Dag: {hit_date}   Status: {status or '–'}   Bana: {track or '–'}",
         f"Start: {start_time or '–'}   Avdelningar: {len(suggestion['legs'])}",
         (
-            f"Modell: HistGradientBoosting tränad på {n_full} historiska starter "
-            f"({HISTORY_CSV.name})."
+            f"Modell: HistGradientBoosting tränad på {n_full} starter före "
+            f"{metrics.get('cut_date')} ({HISTORY_CSV.name}). "
+            "Samma modell kalibreras på holdouten och scorar live. "
+            "Varianten utan aktuella odds utelämnar market_implied_prob, "
+            "market_share_pool och market_share_missing."
         ),
         (
             f"Tidsplit-test (före {metrics.get('cut_date')} / från {metrics.get('cut_date')}): "
@@ -422,13 +519,30 @@ def render_report(
         "ENKEL VINNARRAD  (högst model_p per avdelning)",
         "════════════════════════════════════════",
         suggestion["enkelrad"],
+        "",
+        "UTAN AKTUELLA ODDS  (bredvid marknadsfavoriten)",
+        f"Utan odds:  {suggestion['no_odds_rad']}",
+        f"Marknad:    {suggestion['marknad_rad']}",
+        (
+            "Skiljer sig i avdelning: "
+            + (", ".join(str(leg) for leg in suggestion["no_odds_diff_legs"]) or "ingen")
+        ),
     ]
+    if suggestion.get("combo"):
+        combo = suggestion["combo"]
+        lines.append(
+            f"Kombinationsodds för enkelraden: {combo['odds']:.2f}  "
+            f"value={_fmt(combo['value'], '.2f')}  "
+            "(model_p avd1 × model_p avd2 × odds)."
+        )
+    lines.append("")
     for leg in suggestion["legs"]:
         spik = leg["spik"]
         role = "spik" if leg["bank"] else "öppen"
         lines.append(
             f"Avd {leg['leg']}  #{spik['start_number']} {spik['horse_name']}  "
-            f"model_p={spik['model_p']:.3f}  marknad={_fmt(spik['market_p'], '.3f')}  "
+            f"model_p={spik['model_p']:.3f}  rå={_fmt(spik.get('model_p_raw'), '.3f')}  "
+            f"marknad={_fmt(spik['market_p'], '.3f')}  "
             f"value={_fmt(spik['value'], '.2f')}  "
             f"tränarbyte={spik['trainer_change']}  "
             f"distansform={_fmt(spik['distance_form'], '.3f')}  "
@@ -451,7 +565,18 @@ def render_report(
         )
         if leg["race_name"]:
             lines.append(f"  {leg['race_name']}")
-        lines.append("  Rankad på model_p")
+        no_odds = leg.get("no_odds_pick") or {}
+        market = leg.get("market_pick") or {}
+        lines.append(
+            f"  Utan odds: #{no_odds.get('start_number')} {no_odds.get('horse_name')}  "
+            f"model_p={_fmt(no_odds.get('model_p_no_odds'), '.3f')}  "
+            f"rå={_fmt(no_odds.get('model_p_no_odds_raw'), '.3f')}"
+        )
+        lines.append(
+            f"  Marknad:   #{market.get('start_number')} {market.get('horse_name')}  "
+            f"marknad={_fmt(market.get('market_p'), '.3f')}"
+        )
+        lines.append("  Rankad på model_p (kalibrerad; rå visas också)")
         for rank, horse in enumerate(leg["by_model_p"], start=1):
             lines.append(_line_from_bits(rank, horse))
         lines.append("  Rankad på value")
@@ -502,7 +627,8 @@ def render_report(
         "════════════════════════════════════════",
         "BESLUT  (typad sammanfattning av topp-raden)",
         "════════════════════════════════════════",
-        f"Säkerhet: {decision.confidence}   Källa: {decision.source}",
+        f"Säkerhet: {decision.confidence}",
+        source_text(decision.source),
         decision.headline,
         decision.rationale,
     ]
@@ -568,12 +694,36 @@ def _line_from_bits(rank: int, horse: dict) -> str:
     return (
         f"  {rank:>2}. #{horse['start_number']:<2} {str(horse['horse_name']):<22} "
         f"model_p={_fmt(horse['model_p'], '.3f')}  "
+        f"rå={_fmt(horse.get('model_p_raw'), '.3f')}  "
         f"marknad={_fmt(horse['market_p'], '.3f')}  "
         f"value={_fmt(horse['value'], '.2f')}  "
         f"tränarbyte={change_s}  "
         f"distansform={_fmt(horse['distance_form'], '.3f')}  "
         f"tidigare={horse.get('prior_starts')}  "
         f"distansstarter={horse.get('distance_starts_prior')}"
+    )
+
+
+def write_refusal(text_path: Path, json_path: Path, message: str, code: int, **extra) -> None:
+    """Skriv ett avslag utan kupong, så en gammal rad inte ligger kvar."""
+    body = "\n".join(
+        [DISCLAIMER, "", message, "", "Ingen rad skrivs.", "", DISCLAIMER]
+    ) + "\n"
+    text_path.parent.mkdir(parents=True, exist_ok=True)
+    text_path.write_text(body, encoding="utf-8")
+    payload = {
+        "disclaimer": DISCLAIMER,
+        "found": False,
+        "refused": True,
+        "error_code": code,
+        "message": message,
+        "enkelrad": None,
+        "value_rad": None,
+        "system_notation": None,
+    }
+    payload.update(extra)
+    json_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
 
 
@@ -616,6 +766,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Startdatum YYYY-MM-DD. Standard är idag i Europe/Stockholm.",
     )
     parser.add_argument(
+        "--game-type",
+        default=None,
+        help=(
+            "Speltyp: V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD eller LD. "
+            "Utan argument söks V75 och därefter V85."
+        ),
+    )
+    parser.add_argument(
         "--max-rows",
         type=int,
         default=50,
@@ -642,13 +800,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.days < 1:
         print("days måste vara minst 1", file=sys.stderr)
         return 2
+    if args.game_type:
+        game_types = (normalize_game_type(args.game_type),)
+        if game_types[0] is None:
+            known = ", ".join(GAME_TYPES)
+            print(f"Okänd speltyp {args.game_type}. Välj en av: {known}", file=sys.stderr)
+            return 2
+    else:
+        game_types = LIVE_GAME_TYPES
 
     start = _parse_date(args.date) if args.date else stockholm_today()
     print(
-        f"Söker V75/V85 från {start.isoformat()} och {args.days - 1} dagar framåt "
+        f"Söker {'/'.join(game_types)} från {start.isoformat()} och {args.days - 1} dagar framåt "
         "(Europe/Stockholm). Hämtar kalender med paus mellan anrop…"
     )
-    discovered = discover_vgame(start, days=args.days)
+    discovered = discover_vgame(start, days=args.days, game_types=game_types)
     LIVE_DIR.mkdir(parents=True, exist_ok=True)
     text_path = LIVE_DIR / "suggested_rows.txt"
     json_path = LIVE_DIR / "suggested_rows.json"
@@ -684,9 +850,19 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     rows = rows_from_game(game, hit.game_type, require_results=False)
-    if not rows:
-        print(f"{hit.game_id} saknar starter.", file=sys.stderr)
-        return 1
+    problem = assess_card(game, rows, hit.game_type)
+    if not problem["ok"]:
+        write_refusal(
+            text_path,
+            json_path,
+            problem["message"],
+            problem["code"],
+            game_type=hit.game_type,
+            game_id=hit.game_id,
+            date=hit.date,
+        )
+        print(problem["message"], file=sys.stderr)
+        return int(problem["code"])
     if not HISTORY_CSV.exists():
         print(
             f"Saknar historik: {HISTORY_CSV}. Kör först "
@@ -716,12 +892,20 @@ def main(argv: list[str] | None = None) -> int:
 
     print("Tränar modell på historiska starter…")
     evaluation = run_mvp(HISTORY_CSV)
-    historical = load_starters(HISTORY_CSV)
-    fitted = fit_full(historical, calibrator=evaluation.calibrator)
+    if evaluation.fitted is None or evaluation.fitted_no_odds is None:
+        print("Modellen kunde inte tränas.", file=sys.stderr)
+        return 1
+    fitted = evaluation.fitted
     drift = track_calibration_history(evaluation.metrics)
-    scored = score_starters(fitted, pd.DataFrame(rows))
+    frame = pd.DataFrame(rows)
+    scored = score_starters(fitted, frame)
+    scored_no_odds = score_starters(evaluation.fitted_no_odds, frame)
+    scored["model_p_no_odds"] = scored_no_odds["model_p"].to_numpy()
+    scored["model_p_no_odds_raw"] = scored_no_odds["model_p_raw"].to_numpy()
     scored = apply_news_adjustments(scored, news.adjustments)
-    suggestion = build_suggestion(scored)
+    spec = GAME_TYPES[normalize_game_type(hit.game_type)]
+    combo_odds = combo_odds_table(game, spec["pool_key"]) if spec["combo"] else None
+    suggestion = build_suggestion(scored, combo_odds=combo_odds)
     ranked = rank_candidate_rows(scored, max_rows=args.max_rows, per_leg=args.candidates_per_leg)
     legs_open = sum(1 for leg in suggestion["legs"] if not leg["bank"])
     decision = decide(
@@ -730,7 +914,9 @@ def main(argv: list[str] | None = None) -> int:
             for r in ranked["rows"]
         ],
         legs_open=legs_open,
-        news_flags=tuple(news.flags),
+        news_flags=tuple(
+            ([news.warning] if news.failed and news.warning else []) + list(news.flags)
+        ),
     )
     n_hist = sum(1 for row in rows if (row.get("prior_starts") or 0) > 0)
     n_dist = sum(1 for row in rows if (row.get("distance_starts_prior") or 0) > 0)
@@ -775,6 +961,9 @@ def main(argv: list[str] | None = None) -> int:
         "enkelrad": suggestion["enkelrad"],
         "value_rad": suggestion["value_rad"],
         "marknad_rad": suggestion["marknad_rad"],
+        "no_odds_rad": suggestion["no_odds_rad"],
+        "no_odds_diff_legs": suggestion["no_odds_diff_legs"],
+        "combo": suggestion.get("combo"),
         "system_notation": suggestion["system_notation"],
         "n_system_rows": suggestion["n_system_rows"],
         "system_rows": suggestion["system_rows"],
