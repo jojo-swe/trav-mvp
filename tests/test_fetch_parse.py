@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -12,12 +14,20 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from fetch_atg_sample import (  # noqa: E402
+    EXIT_GALLOP,
+    EXIT_INCOMPLETE,
+    GAME_TYPES,
+    DiscoverResult,
+    VGameHit,
     apply_history,
+    assess_card,
+    combo_odds_table,
+    pool_key_for,
     rows_from_game,
     rows_from_race,
     swedish_result_race_ids,
 )
-from predict_live import build_suggestion  # noqa: E402
+from predict_live import build_suggestion, main  # noqa: E402
 
 
 class RowsFromGameTest(unittest.TestCase):
@@ -39,7 +49,6 @@ class RowsFromGameTest(unittest.TestCase):
             "horse_name",
             "final_odds",
             "market_implied_prob",
-            "market_share_pool",
             "won",
             "place",
             "field_size",
@@ -59,6 +68,10 @@ class RowsFromGameTest(unittest.TestCase):
                 (left - right).abs().max() < 1e-5,
                 f"{column} max diff {(left - right).abs().max()}",
             )
+        laredo = parsed[parsed["horse_name"] == "Laredo Boko"]
+        self.assertEqual(len(laredo), 1)
+        self.assertAlmostEqual(float(laredo["market_share_pool"].iloc[0]), 29 / 10000)
+        self.assertEqual(int(laredo["market_share_missing"].iloc[0]), 0)
 
 
 class HistoryTest(unittest.TestCase):
@@ -184,9 +197,9 @@ class SuggestionTest(unittest.TestCase):
             ]
         )
         suggestion = build_suggestion(scored)
-        self.assertEqual(suggestion["enkelrad"], "1-4")
+        self.assertEqual(suggestion["enkelrad"], "1:1-2:4")
         # B has value 2.0 vs A's 0.8, so leg 1 is garderad. Leg 2 is a single.
-        self.assertEqual(suggestion["system_notation"], "1/2-4")
+        self.assertEqual(suggestion["system_notation"], "1:1/2-2:4")
         self.assertEqual(suggestion["n_system_rows"], 2)
         self.assertEqual(suggestion["legs"][0]["reserves"][0]["horse_name"], "B")
 
@@ -205,6 +218,177 @@ def _start(number, place, name, odds):
         },
         "driver": {"id": 80 + number, "firstName": "K", "lastName": name},
         "result": {"place": place, "finalOdds": odds},
+    }
+
+
+class NoIdAndScaleTest(unittest.TestCase):
+    def test_horse_without_id_is_kept_and_has_no_history(self):
+        start = _live_start(4, "Voje Lotta", horse_id=None, start_id="2026-10-31_78_6_4")
+        game = {"id": "g", "type": "V85", "races": [_race("2026-10-31_78_6", [start, _live_start(2, "Annan", 9)])]}
+        rows = rows_from_game(game, "V85", require_results=False)
+        voje = next(row for row in rows if row["horse_name"] == "Voje Lotta")
+        self.assertEqual(voje["horse_id"], "noid:2026-10-31_78_6_4")
+        self.assertEqual(voje["horse_id_fallback"], 1)
+        self.assertEqual(voje["leg"], 1)
+        apply_history(
+            rows,
+            extra_events={"noid:2026-10-31_78_6_4": [("2020-01-01", "1", 1609, "short", 1, 2.0, "old", "1")]},
+        )
+        self.assertEqual(voje["prior_starts"], 0)
+        self.assertEqual(voje["trainer_change"], 0)
+
+    def test_bet_distribution_always_divides_by_10000_and_does_not_copy_odds(self):
+        starts = [
+            _live_start(1, "Fav", 1, odds=200, bet=4000),
+            _live_start(2, "Long", 2, odds=5000, bet=40),
+            _live_start(3, "NoPool", 3, odds=300, bet=None),
+        ]
+        game = {"id": "g", "type": "V85", "races": [_race("r", starts)]}
+        rows = rows_from_game(game, "V85", require_results=False)
+        by_number = {row["start_number"]: row for row in rows}
+        self.assertAlmostEqual(by_number[1]["market_share_pool"], 0.4)
+        self.assertAlmostEqual(by_number[2]["market_share_pool"], 0.004)
+        self.assertIsNone(by_number[3]["market_share_pool"])
+        self.assertEqual(by_number[3]["market_share_missing"], 1)
+        self.assertNotEqual(by_number[3]["market_share_pool"], by_number[3]["market_implied_prob"])
+
+    def test_pool_key_follows_game_type(self):
+        start = _live_start(1, "A", 1, odds=200, bet=1000)
+        start["pools"]["V65"] = {"betDistribution": 2500}
+        game = {"id": "g", "type": "V65", "races": [_race("r", [start, _live_start(2, "B", 2, odds=400, bet=1000)])]}
+        game["races"][0]["starts"][1]["pools"]["V65"] = {"betDistribution": 100}
+        rows = rows_from_game(game, "V65", require_results=False)
+        first = next(row for row in rows if row["start_number"] == 1)
+        second = next(row for row in rows if row["start_number"] == 2)
+        self.assertAlmostEqual(first["market_share_pool"], 0.25)
+        self.assertAlmostEqual(second["market_share_pool"], 0.01)
+        self.assertEqual(pool_key_for("DD"), "dd")
+        self.assertEqual(pool_key_for("gs75"), "GS75")
+        for name, spec in GAME_TYPES.items():
+            self.assertEqual(pool_key_for(name), spec["pool_key"])
+            self.assertGreaterEqual(spec["legs"], 2)
+
+
+class CardAssessmentTest(unittest.TestCase):
+    def test_missing_leg_is_an_error_and_main_writes_no_coupon(self):
+        races = []
+        for leg in range(1, 9):
+            if leg == 2:
+                starts = [_live_start(1, "Struken", 9, scratched=True)]
+            else:
+                starts = [
+                    _live_start(1, f"H{leg}", 100 + leg),
+                    _live_start(2, f"I{leg}", 200 + leg, odds=400, bet=2000),
+                ]
+            races.append(_race(f"2026-10-31_78_{leg + 4}", starts))
+        game = {"id": "V85_2026-10-31_78_5", "status": "bettable", "races": races}
+        rows = rows_from_game(game, "V85", require_results=False)
+        self.assertNotIn(2, {row["leg"] for row in rows})
+        problem = assess_card(game, rows, "V85")
+        self.assertFalse(problem["ok"])
+        self.assertEqual(problem["code"], EXIT_INCOMPLETE)
+        self.assertIn("avdelning 2", problem["message"])
+        self.assertIn("Ingen rad skrivs", problem["message"])
+
+        hit = VGameHit(
+            game_type="V85",
+            game_id=game["id"],
+            date="2026-10-31",
+            status="bettable",
+            start_time="2026-10-31T15:00:00",
+            calendar={"games": {}},
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            live = Path(tmp)
+            with (
+                patch("predict_live.discover_vgame", return_value=DiscoverResult(hit=hit)),
+                patch("predict_live.fetch_game", return_value=game),
+                patch("predict_live.LIVE_DIR", live),
+            ):
+                code = main(["--date", "2026-10-31", "--game-type", "V85", "--no-news"])
+            text = (live / "suggested_rows.txt").read_text(encoding="utf-8")
+            payload = json.loads((live / "suggested_rows.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, EXIT_INCOMPLETE)
+        self.assertIn("Ingen rad skrivs", text)
+        self.assertIsNone(payload["enkelrad"])
+        self.assertNotRegex(text, r"(?m)^\d+:\d+")
+
+    def test_gallop_is_refused_instead_of_an_empty_row(self):
+        races = [
+            _race(f"g{i}", [_live_start(1, f"H{i}", i), _live_start(2, f"I{i}", 10 + i)], sport="gallop")
+            for i in range(1, 6)
+        ]
+        game = {"id": "V5_2026-10-31_56_4", "races": races}
+        rows = rows_from_game(game, "V5", require_results=False)
+        self.assertEqual(rows, [])
+        problem = assess_card(game, rows, "V5")
+        self.assertEqual(problem["kind"], "gallop")
+        self.assertEqual(problem["code"], EXIT_GALLOP)
+        self.assertIn("galopp", problem["message"])
+
+    def test_dd_combo_odds_are_decimal_and_indexed_by_start_number(self):
+        leg1 = [_live_start(3, "A", 1), _live_start(10, "B", 2)]
+        leg2 = [_live_start(4, "C", 3), _live_start(10, "D", 4)]
+        game = {
+            "id": "dd_x",
+            "races": [_race("a", leg1), _race("b", leg2)],
+            "pools": {"dd": {"comboOdds": [[0, 501], [1200, 250]]}},
+        }
+        table = combo_odds_table(game, "dd")
+        self.assertAlmostEqual(table[(3, 10)], 5.01)
+        self.assertAlmostEqual(table[(10, 4)], 12.0)
+        self.assertNotIn((3, 4), table)
+        rows = rows_from_game(game, "DD", require_results=False)
+        self.assertEqual(assess_card(game, rows, "DD")["ok"], True)
+        scored = pd.DataFrame(rows)
+        scored["model_p"] = 0.2
+        scored.loc[(scored["leg"] == 1) & (scored["start_number"] == 3), "model_p"] = 0.7
+        scored.loc[(scored["leg"] == 2) & (scored["start_number"] == 10), "model_p"] = 0.8
+        scored["model_p_raw"] = scored["model_p"]
+        scored["market_p"] = 0.25
+        scored["value"] = scored["model_p"] / scored["market_p"]
+        suggestion = build_suggestion(scored, combo_odds=table)
+        self.assertIn("1:", suggestion["enkelrad"])
+        self.assertIn("2:", suggestion["enkelrad"])
+        self.assertIsNotNone(suggestion["combo"])
+        self.assertGreater(suggestion["combo"]["odds"], 1)
+
+
+def _race(race_id, starts, sport="trot", status="upcoming"):
+    return {
+        "id": race_id,
+        "date": "2026-10-31",
+        "name": race_id,
+        "distance": 1609,
+        "startMethod": "auto",
+        "sport": sport,
+        "status": status,
+        "track": {"id": 78, "name": "Bjerke", "countryCode": "NO"},
+        "starts": starts,
+    }
+
+
+def _live_start(number, name, horse_id=1, odds=200, bet=5000, scratched=False, start_id=None):
+    pools = {"vinnare": {"odds": odds}}
+    if bet is not None:
+        pools["V85"] = {"betDistribution": bet}
+    horse = {
+        "name": name,
+        "age": 6,
+        "sex": "gelding",
+        "trainer": {"id": 1, "firstName": "T", "lastName": "T"},
+        "statistics": {"life": {"starts": 1, "winPercentage": 1000, "placePercentage": 1000}},
+    }
+    if horse_id is not None:
+        horse["id"] = horse_id
+    return {
+        "id": start_id or f"{number}-{name}",
+        "number": number,
+        "postPosition": number,
+        "scratched": scratched,
+        "horse": horse,
+        "driver": {"id": 2, "firstName": "K", "lastName": "K"},
+        "pools": pools,
     }
 
 
