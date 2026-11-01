@@ -155,8 +155,13 @@ I vårt CSV mappas “robot-/startliste-automation” till fält som redan finns
 ```
 trav-mvp/
   README.md
+  AGENTS.md                      # privacy-regler för agenter
   requirements.txt
   .gitignore
+  .gitleaks.toml                 # privacy-guard, utökar gitleaks
+  .pre-commit-config.yaml
+  .github/workflows/privacy-guard.yml
+  docs/privacy-guard.md
   data/atg_starters.csv          # primär träning: svenska travstarter (fetch --expand)
   data/atg_starters_sample.csv   # litet V75/V85-stickprov, används av parsertestet
   data/history/                  # jsonl-checkpoint från --expand (gitignorerad)
@@ -201,6 +206,10 @@ Tränarbyte är beräknat mot senaste tidigare start (ett byte på kortet: avd 2
 2. Snapshotta **pre-race** odds (inte bara finalOdds) för äkta marknadsfeatures.
 3. Benter-blend + V-system simulator (kostnad, 5–8 rätt-fördelning).
 4. Undvik allt som liknar förbjudet robotspel.
+
+## Privacy / Integritet
+
+Inga privata uppgifter i git eller i PR-text. Reglerna ligger i `.gitleaks.toml` och körs lokalt med `pre-commit install` samt i CI. Så här installeras kitet: [docs/privacy-guard.md](docs/privacy-guard.md). Agentinstruktioner: [AGENTS.md](AGENTS.md).
 
 ## Licens / privat
 
