@@ -39,6 +39,15 @@ from typing import Literal
 
 Confidence = Literal["low", "medium", "high"]
 Source = Literal["openai_decisions_pattern", "heuristic_fallback"]
+RULE_SOURCE_TEXT = (
+    "Källa: regel (heuristic_fallback). Ingen extern beslutsmodell anropades."
+)
+
+
+def source_text(source: str) -> str:
+    if source == "heuristic_fallback":
+        return RULE_SOURCE_TEXT
+    return "Källa: extern modell (openai_decisions_pattern)."
 
 
 @dataclass(frozen=True)
@@ -64,7 +73,7 @@ def _heuristic_verdict(
         return DecisionVerdict(
             confidence="low",
             headline="Inga rader",
-            rationale="Ingen giltig rankad rad kunde byggas.",
+            rationale=RULE_SOURCE_TEXT + " Ingen giltig rankad rad kunde byggas.",
             risk_flags=news_flags,
             source="heuristic_fallback",
         )
@@ -84,7 +93,7 @@ def _heuristic_verdict(
         # Nyhetsflaggor sänker aldrig under "low" men gör oss inte mer
         # säkra än modellen redan var — ren försiktighetsregel.
         confidence = "low" if confidence != "high" else "medium"
-    rationale = (
+    rationale = RULE_SOURCE_TEXT + " " + (
         f"Bästa raden ({best.coupon}) har {gap:.2f}x högre kombinerad sannolikhet än rad 2."
         if gap is not None
         else f"Bästa raden ({best.coupon}) saknar en nära rad 2 att jämföra mot."
