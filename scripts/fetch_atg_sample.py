@@ -43,8 +43,26 @@ API_PREFIX = "/services/racinginfo/v1/api/"
 
 # Stickprovet tar första spelade V-omgången den dagen, i den här ordningen.
 SAMPLE_GAME_TYPES = ("V85", "V75", "V86", "V64", "V65")
-# Live-raden är bara lördagens stora spel.
+# Utan --game-type söker live först V75, sedan V85 (samma ordning som tidigare).
 LIVE_GAME_TYPES = ("V75", "V85")
+# Vinnare per avdelning. pool_key är nyckeln i startens pools respektive game.pools.
+# combo=True: value läses från game.pools[pool_key].comboOdds, inte från vinnarodds.
+GAME_TYPES: dict[str, dict] = {
+    "V75": {"legs": 7, "pool_key": "V75", "calendar_keys": ("V75",), "combo": False},
+    "V85": {"legs": 8, "pool_key": "V85", "calendar_keys": ("V85",), "combo": False},
+    "V86": {"legs": 8, "pool_key": "V86", "calendar_keys": ("V86",), "combo": False},
+    "V64": {"legs": 6, "pool_key": "V64", "calendar_keys": ("V64",), "combo": False},
+    "V65": {"legs": 6, "pool_key": "V65", "calendar_keys": ("V65",), "combo": False},
+    "V5": {"legs": 5, "pool_key": "V5", "calendar_keys": ("V5",), "combo": False},
+    "V4": {"legs": 4, "pool_key": "V4", "calendar_keys": ("V4",), "combo": False},
+    "V3": {"legs": 3, "pool_key": "V3", "calendar_keys": ("V3",), "combo": False},
+    "GS75": {"legs": 7, "pool_key": "GS75", "calendar_keys": ("GS75",), "combo": False},
+    "DD": {"legs": 2, "pool_key": "dd", "calendar_keys": ("dd", "DD"), "combo": True},
+    "LD": {"legs": 2, "pool_key": "ld", "calendar_keys": ("ld", "LD"), "combo": True},
+}
+CANCELLED_RACE_STATUSES = {"cancelled", "deleted", "abandoned"}
+EXIT_INCOMPLETE = 3
+EXIT_GALLOP = 4
 # Inte spelbart: redan kört eller inställt. Övriga statusar med id provas.
 SKIP_STATUSES = {"cancelled", "results", "deleted", "finished", "abandoned", "final"}
 
@@ -236,12 +254,60 @@ def is_scratched(start: dict) -> bool:
     return bool(result.get("scratched"))
 
 
+def normalize_game_type(text: str | None) -> str | None:
+    """Kanoniskt namn (V85, DD, …) eller None om typen inte stöds."""
+    if text is None:
+        return None
+    key = str(text).strip().upper()
+    if key in GAME_TYPES:
+        return key
+    return None
+
+
+def pool_key_for(gtype: str | None) -> str | None:
+    canonical = normalize_game_type(gtype)
+    if canonical:
+        return GAME_TYPES[canonical]["pool_key"]
+    if gtype:
+        return str(gtype)
+    return None
+
+
+def is_fallback_horse_id(horse_id) -> bool:
+    text = norm_id(horse_id) or ""
+    return text.startswith("noid:")
+
+
+def starter_horse_id(start: dict) -> str | None:
+    """ATG-häst-id, eller ett syntetiskt id som inte kan träffa historiken.
+
+    Fallback är startens id om det finns, annars namn och startnummer.
+    Hästar med fallback-id får prior_starts=0 i apply_history.
+    """
+    horse = start.get("horse") or {}
+    hid = horse.get("id")
+    if hid is not None and str(hid).strip() not in {"", "nan", "None"}:
+        return hid
+    start_id = start.get("id")
+    if start_id:
+        return f"noid:{start_id}"
+    name = (horse.get("name") or "").strip()
+    number = start.get("number")
+    if name or number is not None:
+        return f"noid:{name or 'okand'}:{number}"
+    return None
+
+
+def _has_starter_identity(start: dict) -> bool:
+    return starter_horse_id(start) is not None
+
+
 def active_starts(race: dict, *, require_results: bool) -> list[dict]:
     starts = []
     for start in race.get("starts") or []:
         if is_scratched(start):
             continue
-        if not (start.get("horse") or {}).get("id"):
+        if not _has_starter_identity(start):
             continue
         result = start.get("result") or {}
         if require_results:
@@ -251,6 +317,28 @@ def active_starts(race: dict, *, require_results: bool) -> list[dict]:
             continue
         starts.append(start)
     return starts
+
+
+def bet_distribution_share(pools: dict, pool_key: str | None) -> tuple[float | None, int | None]:
+    """Poolandel som bråk. ATG lagrar hundradels procent: 10000 = 100 %.
+
+    Saknas poolen eller betDistribution blir resultatet (None, None).
+    0 är en riktig andel, inte ett saknat värde. Implied probability kopieras
+    inte hit.
+    """
+    if not pool_key:
+        return None, None
+    block = (pools or {}).get(pool_key)
+    if not isinstance(block, dict) or "betDistribution" not in block:
+        return None, None
+    raw = block.get("betDistribution")
+    if raw is None or isinstance(raw, bool):
+        return None, None
+    try:
+        number = int(raw)
+    except (TypeError, ValueError):
+        return None, None
+    return number / 10000.0, number
 
 
 def rows_from_game(
@@ -302,17 +390,11 @@ def rows_from_game(
             horse = start.get("horse") or {}
             driver = start.get("driver") or {}
             trainer = horse.get("trainer") or {}
+            horse_id = starter_horse_id(start)
             result = start.get("result") or {}
             pools = start.get("pools") or {}
-            vdist = (
-                pools.get("V85") or pools.get("V75") or pools.get(gtype) or {}
-            ).get("betDistribution")
-            market_share = None
-            if isinstance(vdist, int):
-                market_share = vdist / 10000.0 if vdist > 100 else vdist / 100.0
+            market_share, vdist = bet_distribution_share(pools, pool_key_for(gtype))
             implied = (impi / inv_sum) if impi and inv_sum else None
-            if market_share is None and implied is not None:
-                market_share = implied
             stats = horse.get("statistics") or {}
             life = stats.get("life") or {}
             last5 = stats.get("lastFiveStarts") or {}
@@ -342,7 +424,8 @@ def rows_from_game(
                     "field_size": len(field),
                     "start_number": start.get("number"),
                     "post_position": start.get("postPosition"),
-                    "horse_id": horse.get("id"),
+                    "horse_id": horse_id,
+                    "horse_id_fallback": 1 if is_fallback_horse_id(horse_id) else 0,
                     "horse_name": horse.get("name"),
                     "horse_age": horse.get("age"),
                     "horse_sex": horse.get("sex"),
@@ -354,7 +437,8 @@ def rows_from_game(
                     "won": 1 if place == 1 else (0 if place is not None else None),
                     "final_odds": odds,
                     "market_implied_prob": round(implied, 6) if implied else None,
-                    "market_share_pool": round(market_share, 6) if market_share else None,
+                    "market_share_pool": None if market_share is None else round(market_share, 6),
+                    "market_share_missing": 1 if market_share is None else 0,
                     "vinnare_odds_raw": (pools.get("vinnare") or {}).get("odds"),
                     "bet_distribution_raw": vdist,
                     "life_starts": life.get("starts") or 0,
@@ -423,6 +507,8 @@ def apply_history(rows: list[dict], extra_events: dict[str, list[tuple]] | None 
             for event in events:
                 _add_event(history, seen, horse_id, event)
     for row in rows:
+        if is_fallback_horse_id(row.get("horse_id")):
+            continue
         _add_event(history, seen, row.get("horse_id"), _event_from_row(row))
     history_sorted = {
         horse_id: sorted(events, key=_event_sort_key)
@@ -436,6 +522,14 @@ def apply_history(rows: list[dict], extra_events: dict[str, list[tuple]] | None 
         return [item for item in history_sorted.get(key or "", []) if _event_sort_key(item) < current]
 
     for row in rows:
+        if is_fallback_horse_id(row.get("horse_id")):
+            row["prior_starts"] = 0
+            row["trainer_change"] = 0
+            row["driver_change"] = 0
+            row["distance_starts_prior"] = 0
+            row["recent_form"] = None
+            row["distance_form_source"] = "record" if row.get("distance_form") else "none"
+            continue
         prev = prior(row.get("horse_id"), row.get("date"), row.get("race_id"))
         row["prior_starts"] = len(prev)
         if prev:
@@ -493,6 +587,7 @@ PREFERRED_FIELDS = [
     "start_number",
     "post_position",
     "horse_id",
+    "horse_id_fallback",
     "horse_name",
     "horse_age",
     "horse_sex",
@@ -507,6 +602,7 @@ PREFERRED_FIELDS = [
     "final_odds",
     "market_implied_prob",
     "market_share_pool",
+    "market_share_missing",
     "distance_form",
     "distance_form_source",
     "distance_starts_prior",
@@ -575,12 +671,19 @@ def discover_vgame(
     days: int = 14,
     game_types: tuple[str, ...] = LIVE_GAME_TYPES,
 ) -> DiscoverResult:
-    """Första spelbara V75/V85 i [start, start+days) enligt kalendern.
+    """Första spelbara omgången av game_types i [start, start+days).
 
     Idag vinner om den omgången fortfarande är öppen (inte results/cancelled).
     Platshållare utan id (status scheduled) sparas men väljs inte.
+    DD/LD slås upp på kalenderns nycklar dd/ld.
     """
     start = start or stockholm_today()
+    canonical_types: list[str] = []
+    for game_type in game_types:
+        canonical = normalize_game_type(game_type)
+        if canonical and canonical not in canonical_types:
+            canonical_types.append(canonical)
+    game_types = tuple(canonical_types) or tuple(game_types)
     result = DiscoverResult()
     for offset in range(max(days, 0)):
         day = start + timedelta(days=offset)
@@ -593,8 +696,14 @@ def discover_vgame(
             continue
         games = calendar.get("games") or {}
         found: list[dict] = []
+        seen_ids: set[str] = set()
         for game_type in game_types:
-            for game in games.get(game_type) or []:
+            spec = GAME_TYPES.get(game_type) or {}
+            calendar_keys = spec.get("calendar_keys") or (game_type,)
+            entries: list[dict] = []
+            for calendar_key in calendar_keys:
+                entries.extend(games.get(calendar_key) or [])
+            for game in entries:
                 status = (game.get("status") or "").lower()
                 game_id = game.get("id")
                 if status in SKIP_STATUSES:
@@ -608,6 +717,9 @@ def discover_vgame(
                         }
                     )
                     continue
+                if game_id in seen_ids:
+                    continue
+                seen_ids.add(game_id)
                 found.append(
                     {
                         "game_type": game_type,
@@ -639,6 +751,97 @@ def discover_vgame(
 
 def fetch_game(game_id: str) -> dict:
     return get(f"games/{game_id}")
+
+
+def combo_odds_table(game: dict, pool_key: str) -> dict[tuple[int, int], float]:
+    """Decimalodds för DD/LD, nyckel (startnummer avd 1, startnummer avd 2).
+
+    ATG:s comboOdds är en matris i samma ordning som starts-arrayerna,
+    med odds × 100. 0 betyder att kombinationen inte har pris.
+    """
+    pool = ((game.get("pools") or {}).get(pool_key) or {})
+    matrix = pool.get("comboOdds") if isinstance(pool, dict) else None
+    races = game.get("races") or []
+    if not isinstance(matrix, list) or len(races) < 2:
+        return {}
+    leg1 = races[0].get("starts") or []
+    leg2 = races[1].get("starts") or []
+    table: dict[tuple[int, int], float] = {}
+    for i, row in enumerate(matrix):
+        if i >= len(leg1) or not isinstance(row, list):
+            continue
+        number1 = leg1[i].get("number")
+        if number1 is None:
+            continue
+        for j, raw in enumerate(row):
+            if j >= len(leg2):
+                break
+            number2 = leg2[j].get("number")
+            if number2 is None or not raw:
+                continue
+            try:
+                table[(int(number1), int(number2))] = float(raw) / 100.0
+            except (TypeError, ValueError):
+                continue
+    return table
+
+
+def assess_card(game: dict, rows: list[dict], game_type: str) -> dict:
+    """Avgör om omgången kan tippas.
+
+    Galopp ger kind=gallop (exit 4). Saknad eller tom avdelning ger
+    kind=incomplete (exit 3). En kortare rad ska inte skrivas.
+    """
+    canonical = normalize_game_type(game_type) or str(game_type)
+    spec = GAME_TYPES.get(canonical)
+    game_id = game.get("id") or ""
+    races = list(enumerate(game.get("races") or [], start=1))
+    active = [
+        (leg, race)
+        for leg, race in races
+        if (race.get("status") or "").lower() not in CANCELLED_RACE_STATUSES
+    ]
+    if active and all((race.get("sport") or "trot") == "gallop" for _, race in active):
+        return {
+            "ok": False,
+            "code": EXIT_GALLOP,
+            "kind": "gallop",
+            "message": (
+                f"{canonical} {game_id} är galopp och tippas inte. Ingen rad skrivs."
+            ),
+        }
+    if spec is None:
+        return {
+            "ok": False,
+            "code": EXIT_INCOMPLETE,
+            "kind": "incomplete",
+            "message": f"Speltypen {canonical} stöds inte. Ingen rad skrivs.",
+        }
+    present = {int(row["leg"]) for row in rows if row.get("leg") is not None}
+    expected = spec["legs"]
+    missing = [n for n in range(1, expected + 1) if n not in present]
+    if not missing:
+        return {"ok": True, "code": 0, "kind": "ok", "message": ""}
+    details = []
+    for n in missing:
+        if 1 <= n <= len(races):
+            race = races[n - 1][1]
+            status = race.get("status") or "–"
+            sport = race.get("sport") or "–"
+            details.append(
+                f"avdelning {n} (lopp {race.get('id') or '–'}, status {status}, sport {sport})"
+            )
+        else:
+            details.append(f"avdelning {n} (finns inte i omgången, väntade {expected})")
+    return {
+        "ok": False,
+        "code": EXIT_INCOMPLETE,
+        "kind": "incomplete",
+        "message": (
+            f"{canonical} {game_id} är ofullständig: saknar {', '.join(details)}. "
+            "Ingen rad skrivs."
+        ),
+    }
 
 
 def save_live_payloads(hit: VGameHit, game: dict, rows: list[dict]) -> dict[str, Path]:
