@@ -12,15 +12,26 @@ pip install -r requirements.txt
 # utökad historik: alla avslutade svenska travlopp (återupptagbart, ≥0,4 s mellan anrop)
 python scripts/fetch_atg_sample.py --expand --from-date 2025-10-10 --to-date 2026-10-09 --game-id V85_2026-10-10_5_6
 python scripts/train_mvp.py
-# nästa V75/V85: hämta live-data, träna, skriv vinnarrad
+# nästa V75 eller V85: hämta live-data, träna, skriv vinnarrad
 python scripts/predict_live.py
+# ett annat vinnarspel, till exempel lördagens V86 eller en dubbel
+python scripts/predict_live.py --game-type V86
+python scripts/predict_live.py --game-type DD
 # grafiskt gränssnitt
 streamlit run scripts/gui.py
 # valfritt: litet V-omgångsstickprov (inte träningsfilen)
 # python scripts/fetch_atg_sample.py
 ```
 
-`predict_live.py` tittar upp till 14 dagar framåt från idag (Europe/Stockholm), tar dagens V75/V85 om den fortfarande är spelbar, annars nästa publicerade omgång. Den sparar startlista och rå-JSON under `data/live/`, tränar på `data/atg_starters.csv` och skriver enkelrad plus ett litet system till stdout och `data/live/suggested_rows.txt`. Minst 0,4 s mellan varje HTTP-anrop. Inga kuponger skickas till ATG.
+`predict_live.py` tittar upp till 14 dagar framåt från idag (Europe/Stockholm). Utan `--game-type` tar den dagens V75 om den fortfarande är spelbar, annars V85, annars nästa publicerade omgång av de typerna. Med `--game-type` begränsas sökningen till en av V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD och LD.
+
+Kuponger skrivs med avdelningsnummer: `1:3-2:4-3:6`. Det gäller enkelraden, Rad B och systemet. Hästar utan ATG-`horse.id` behålls med fallback-id `noid:{start-id}` och `prior_starts=0`. Blir en avdelning tom eller saknas avslutas skriptet med kod 3 och ingen rad skrivs. En ren galoppomgång avslutas med kod 4 och texten att den inte tippas.
+
+DD och LD läser `game.pools.dd` / `game.pools.ld` `comboOdds` (matris i starts-ordning, odds × 100) och använder dem som value för kombinationen. Övriga spel läser `betDistribution` på just den speltypens poolnyckel och delar alltid med 10 000. Saknas poolen blir `market_share_pool` tomt (`market_share_missing=1`). Implied probability kopieras inte dit.
+
+Live-modellen är tidsplit-modellen från `run_mvp` (träning före brytdatum, kalibrering på holdouten). Samma objekt scorar live. Kalibreringen klipper inte råsannolikheter till 1,0. Rapporten visar både kalibrerad `model_p` och rå sannolikhet, plus en variant utan aktuella odds (`market_implied_prob`, `market_share_pool`, `market_share_missing`) bredvid marknadsfavoriten. Misslyckad nyhetssökning skrivs som varning. Beslutets källa anges som regeln när ingen extern modell anropas.
+
+Skriptet sparar startlista och rå-JSON under `data/live/` och skriver förslaget till stdout och `data/live/suggested_rows.txt`. Minst 0,4 s mellan varje HTTP-anrop. Inga kuponger skickas till ATG. Det finns ingen sparad modellfil: nästa körning tränar om från CSV:n. `train_mvp.py` skriver samma mått, inklusive top-1 utan aktuella odds.
 
 Historiken byggs av `fetch_atg_sample.py --expand`: kalenderdag → avslutade travlopp på svenska banor → starter. Rå-JSON och checkpoint (`data/history/`) är gitignorerade. Tränings-CSV:n `data/atg_starters.csv` är den fil `train_mvp` / `predict_live` läser. `--game-id` hämtar dessutom `horses/{id}` för startande som saknar tidigare start eller distansform, och fyller på med de loppen. Avbruten hämtning fortsätter från `data/history/done_races.txt`.
 
@@ -31,7 +42,21 @@ Historiken byggs av `fetch_atg_sample.py --expand`: kalenderdag → avslutade tr
 | **V75** | 7 vinnare | 7 / 6 / 5 rätt | Tillbaka som lördagsspel från **28 nov 2026** (radpris 60 öre). Källa: [omatg.se](https://omatg.se/nyheter/v75-tillbaka-pa-lordagarna-premiar-28-november/) |
 | **V85** | 8 vinnare | 8 / 7 / 6 / 5 rätt | Premiär 25 okt 2025; **pausas** när V75 återkommer. Källa: samma + [ATG kundservice](https://atg-extern.kb.kundo.se/guide/vilka-spelformer-finns-och-hur-hogt-ar-radpriset) |
 
-MVP:t modellerar **per-lopp vinstsannolikhet**; V75/V85-system = produkt/kombination av avdelningsprobabilitet + value vs pool.
+MVP:t modellerar **per-lopp vinstsannolikhet**. V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD och LD är samma radbygge med olika antal avdelningar. Trio, Tvilling, Komb, Plats och Top7 är inte med: de kräver plats- eller ordningssannolikhet, inte bara vinnare per avdelning. Galopp tippas inte.
+
+| Spel | Avdelningar | Poolnyckel | Anrop |
+|------|-------------|------------|--------|
+| V75 | 7 | `V75` | `python scripts/predict_live.py --game-type V75` |
+| V85 | 8 | `V85` | `python scripts/predict_live.py --game-type V85` |
+| V86 | 8 | `V86` | `python scripts/predict_live.py --game-type V86` |
+| V64 | 6 | `V64` | `python scripts/predict_live.py --game-type V64` |
+| V65 | 6 | `V65` | `python scripts/predict_live.py --game-type V65` |
+| V5 | 5 | `V5` | `python scripts/predict_live.py --game-type V5` |
+| V4 | 4 | `V4` | `python scripts/predict_live.py --game-type V4` |
+| V3 | 3 | `V3` | `python scripts/predict_live.py --game-type V3` |
+| GS75 | 7 | `GS75` | `python scripts/predict_live.py --game-type GS75` |
+| DD | 2 | `dd` + `comboOdds` | `python scripts/predict_live.py --game-type DD` |
+| LD | 2 | `ld` + `comboOdds` | `python scripts/predict_live.py --game-type LD` |
 
 ---
 
@@ -54,7 +79,7 @@ Odokumenterat men **live utan inloggning** (verifierat okt 2026):
 - Identitet: häst, kusk, tränare (id + namn), ägare, uppfödare, hemmahana  
 - Lopp: distans, autostart/volt, bana, `track.condition` (t.ex. `light`)  
 - Resultat: placering, km-tid, prispengar, `finalOdds`  
-- **Marknad:** `pools.vinnare.odds` / `finalOdds` (×100), `pools.plats`, `pools.V85.betDistribution` (poolandel)  
+- **Marknad:** `pools.vinnare.odds` / `finalOdds` (×100), `pools.plats`, speltypens `betDistribution` (alltid /10000 = andel)  
 - Form/utrustning: skor (`shoes`), vagn/sulky (`sulky`), rekord per distansklass, `lastFiveStarts.averageOdds`, års- och livsstatistik (seger%/plats%)  
 - Media-id för video  
 
@@ -168,7 +193,7 @@ Live **V85 Solvalla 2026-10-10** (`V85_2026-10-10_5_6`, spelbar):
 | Value (topp-3) | 1-8-7-14-2-6-5-2 |
 | Marknad | 1-9-11-1-2-6-4-2 |
 
-Tränarbyte är beräknat mot senaste tidigare start (ett byte på kortet: avd 2 #1 Charron). Ace Wibb (avd 4 #14) har 14 tidigare starter men ingen på lång distans, så distansform lämnas tom i stället för ett påhittat värde. `market_share_pool` i historikfilen faller tillbaka till implicerad vinnarsannolikhet när lopp-JSON saknar V-poolens `betDistribution`; live-raden använder publicerad poolandel. Historiska `finalOdds` är stängningsodds. Inga spel läggs.
+Tränarbyte är beräknat mot senaste tidigare start (ett byte på kortet: avd 2 #1 Charron). Ace Wibb (avd 4 #14) har 14 tidigare starter men ingen på lång distans, så distansform lämnas tom i stället för ett påhittat värde. Den incheckade historikfilen byggdes innan poolandelen slutade kopieras från oddsen. Ny hämtning lämnar `market_share_pool` tom när lopp-JSON saknar speltypens `betDistribution`. Historiska `finalOdds` är stängningsodds. Inga spel läggs.
 
 ### Nästa steg mot produktion
 
