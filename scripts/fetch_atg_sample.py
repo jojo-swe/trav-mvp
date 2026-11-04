@@ -891,6 +891,17 @@ def assess_card(game: dict, rows: list[dict], game_type: str) -> dict:
         }
     present = {int(row["leg"]) for row in rows if row.get("leg") is not None}
     expected = spec["legs"]
+    extra = sorted(n for n in present if n > expected)
+    if extra or len(game.get("races") or []) > expected:
+        return {
+            "ok": False,
+            "code": EXIT_INCOMPLETE,
+            "kind": "incomplete",
+            "message": (
+                f"{game_id} har {len(game.get('races') or [])} avdelningar men {canonical} har {expected}. "
+                "Fel speltyp? Ingen rad skrivs."
+            ),
+        }
     missing = [n for n in range(1, expected + 1) if n not in present]
     if not missing:
         return {"ok": True, "code": 0, "kind": "ok", "message": ""}

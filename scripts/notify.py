@@ -127,6 +127,8 @@ def summary_lines(payload: dict, *, max_legs: int = 8) -> list[str]:
                 f"  Avd {horse['leg']} #{horse['start_number']} {horse['horse_name']} "
                 f"– {_pct(horse.get('p'))} mot spelat {_pct(horse.get('pool_share'))}"
             )
+    if payload.get("atg_url"):
+        lines.append(payload["atg_url"])
     warnings = payload.get("warnings") or []
     for warning in warnings[:3]:
         lines.append(f"⚠ {warning}")
@@ -167,6 +169,50 @@ def send_telegram(
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return SendResult("telegram", False, _redact(f"Fel: {exc}", token))
     return SendResult("telegram", True, "skickat")
+
+
+def send_telegram_document(
+    path: Path,
+    *,
+    caption: str = "",
+    token: str | None = None,
+    chat_id: str | None = None,
+    opener=None,
+) -> SendResult:
+    """Skicka en fil (t.ex. ATG-XML) med sendDocument, multipart utan beroenden."""
+    token = token or os.environ.get("TELEGRAM_BOT_TOKEN")
+    chat_id = chat_id or os.environ.get("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        return SendResult("telegram", False, "TELEGRAM_BOT_TOKEN och TELEGRAM_CHAT_ID saknas.")
+    boundary = "trav-mvp-boundary-7f3a"
+    data = Path(path).read_bytes()
+    parts = []
+    for name, value in (("chat_id", str(chat_id)), ("caption", caption[:1000])):
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
+        )
+    parts.append(
+        (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; "
+            f"filename=\"{Path(path).name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        + data
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode())
+    request = urllib.request.Request(
+        f"{TELEGRAM_API}/bot{token}/sendDocument",
+        data=b"".join(parts),
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with (opener or urllib.request.urlopen)(request, timeout=TIMEOUT_S) as response:
+            body = response.read().decode("utf-8", errors="replace")
+            ok = response.status == 200 and json.loads(body or "{}").get("ok")
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        return SendResult("telegram", False, _redact(f"Fel: {exc}", token))
+    return SendResult("telegram", bool(ok), "fil skickad" if ok else _redact(body[:200], token))
 
 
 def send_slack(
@@ -213,10 +259,16 @@ def send_slack(
     return SendResult("slack", True, "skickat")
 
 
-def notify(text: str, *, telegram: bool, slack: bool, opener=None) -> list[SendResult]:
+def notify(
+    text: str, *, telegram: bool, slack: bool, attachment: Path | None = None, opener=None
+) -> list[SendResult]:
     results = []
     if telegram:
         results.append(send_telegram(text, opener=opener))
+        if attachment and Path(attachment).exists() and results[-1].ok:
+            results.append(
+                send_telegram_document(attachment, caption="ATG-fil för Filinlämning", opener=opener)
+            )
     if slack:
         results.append(send_slack(text, opener=opener))
     return results
@@ -238,7 +290,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--test", action="store_true", help="Skicka ett testmeddelande.")
     parser.add_argument("--telegram", action="store_true")
     parser.add_argument("--slack", action="store_true")
+    parser.add_argument("--dry-run", action="store_true", help="Skriv meddelandet, skicka inget.")
     args = parser.parse_args(argv)
+    if args.dry_run:
+        if args.from_json:
+            print("\n".join(summary_lines(json.loads(args.from_json.read_text(encoding="utf-8")))))
+        else:
+            print("Trav MVP: testmeddelande.")
+        return 0
     if not args.telegram and not args.slack:
         configured = configured_channels()
         args.telegram, args.slack = configured["telegram"], configured["slack"]

@@ -1,0 +1,12 @@
+[theme]
+primaryColor = "#0e8f7a"
+font = "sans serif"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "viewer"

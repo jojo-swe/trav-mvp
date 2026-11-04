@@ -1,0 +1,10 @@
+# Fredag och lördag 09:10 svensk tid (V75/V85 lördag, V86 onsdag: lägg till Wed).
+[Unit]
+Description=Kör Trav MVP före helgens omgångar
+
+[Timer]
+OnCalendar=Fri,Sat *-*-* 09:10:00 Europe/Stockholm
+Persistent=true
+
+[Install]
+WantedBy=timers.target

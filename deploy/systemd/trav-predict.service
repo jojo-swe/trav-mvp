@@ -1,0 +1,15 @@
+# Kopiera till /etc/systemd/system/ och justera sökvägen.
+# Hemligheter: /etc/trav-mvp.env (chmod 600) med samma nycklar som .env.example.
+[Unit]
+Description=Trav MVP – analys och notis
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/trav-mvp
+EnvironmentFile=-/etc/trav-mvp.env
+ExecStartPre=/opt/trav-mvp/.venv/bin/python scripts/fetch_atg_sample.py --update
+ExecStart=/opt/trav-mvp/.venv/bin/python scripts/predict_live.py --budget 100 --notify telegram,slack
+SuccessExitStatus=3 4
+User=trav

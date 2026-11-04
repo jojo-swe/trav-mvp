@@ -1,0 +1,64 @@
+# Schemalagd analys med notis. Sätt repo-hemligheterna TELEGRAM_BOT_TOKEN,
+# TELEGRAM_CHAT_ID och/eller SLACK_WEBHOOK_URL. ATG kan blockera molnets
+# IP-adresser; då avslutas jobbet med ett tydligt fel i loggen.
+name: predict
+
+on:
+  workflow_dispatch:
+    inputs:
+      game_type:
+        description: "Speltyp (tomt = V75, annars V85)"
+        required: false
+      budget:
+        description: "Budget i kr"
+        required: false
+        default: "100"
+  schedule:
+    - cron: "17 7 * * 5,6"   # fre/lör 07:17 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Update history
+        continue-on-error: true
+        run: python scripts/fetch_atg_sample.py --update
+      - name: Predict
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          GAME_TYPE: ${{ inputs.game_type }}
+          BUDGET: ${{ inputs.budget || '100' }}
+        run: |
+          set +e
+          channels=""
+          [ -n "$TELEGRAM_BOT_TOKEN" ] && channels="telegram"
+          [ -n "$SLACK_WEBHOOK_URL" ] && channels="${channels:+$channels,}slack"
+          args=(--budget "$BUDGET")
+          [ -n "$GAME_TYPE" ] && args+=(--game-type "$GAME_TYPE")
+          [ -n "$channels" ] && args+=(--notify "$channels")
+          python scripts/predict_live.py "${args[@]}"
+          code=$?
+          # 3 = ofullständig omgång, 4 = galopp: inte ett fel i jobbet.
+          if [ $code -eq 3 ] || [ $code -eq 4 ]; then exit 0; fi
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trav-forslag
+          path: |
+            data/live/suggested_rows.*
+            data/live/coupon_*
+            data/live/trav-mvp_*.xml
+          if-no-files-found: ignore

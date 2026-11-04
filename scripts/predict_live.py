@@ -990,6 +990,37 @@ def render_tips_section(tips: dict, warnings: list[str], exports: dict) -> list[
     return lines
 
 
+def analyze_game(
+    hit: VGameHit,
+    game: dict,
+    evaluation,
+    *,
+    budget: float = DEFAULT_BUDGET,
+    mode: str = "prob",
+    news_adjustments: dict | None = None,
+) -> dict:
+    """Samma analys som CLI:t, för GUI och bottar. Returnerar None-fritt dict
+    med ok=False och message om omgången inte kan tippas."""
+    rows = rows_from_game(game, hit.game_type, require_results=False)
+    problem = assess_card(game, rows, hit.game_type)
+    if not problem["ok"]:
+        return {"ok": False, "message": problem["message"], "code": problem["code"]}
+    apply_history(rows, extra_events=history_from_csv(HISTORY_CSV))
+    scored = score_starters(evaluation.fitted, pd.DataFrame(rows))
+    scored = apply_news_adjustments(scored, news_adjustments or {})
+    tips = tips_summary(scored, game_type=hit.game_type, budget=budget, mode=mode)
+    warnings = collect_warnings(scored, evaluation.metrics, hit.date, None)
+    return {
+        "ok": True,
+        "rows": rows,
+        "scored": scored,
+        "tips": tips,
+        "warnings": warnings,
+        "trackcode": _trackcode(game, rows),
+        "track": next((row.get("track_name") for row in rows if row.get("track_name")), ""),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Hämta nästa V75/V85 och skriv förslag, system och ATG-fil. Lägger inga spel."
@@ -1045,8 +1076,12 @@ def main(argv: list[str] | None = None) -> int:
         if not notify_channels:
             return
         message = "\n".join(notifier.summary_lines(payload))
+        xml = (payload.get("exports") or {}).get("files", {}).get("atg_xml")
         for result in notifier.notify(
-            message, telegram="telegram" in notify_channels, slack="slack" in notify_channels
+            message,
+            telegram="telegram" in notify_channels,
+            slack="slack" in notify_channels,
+            attachment=Path(xml) if xml else None,
         ):
             print(f"Notis {result.channel}: {'ok' if result.ok else 'FEL'} – {result.detail}")
 
