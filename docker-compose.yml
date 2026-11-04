@@ -1,0 +1,43 @@
+# docker compose up -d gui                  GUI på http://localhost:8501
+# docker compose run --rm predict           en analys + notis
+# docker compose --profile bots up -d       Telegram-bot och Slack-kommando
+# docker compose run --rm update            hämta ny historik från ATG
+services:
+  gui:
+    build: .
+    image: trav-mvp
+    # Bara lokalt: GUI:t har ingen inloggning och kan skicka notiser med dina nycklar.
+    ports: ["127.0.0.1:8501:8501"]
+    volumes: ["./data:/app/data"]
+    env_file: [{ path: .env, required: false }]
+    restart: unless-stopped
+
+  predict:
+    image: trav-mvp
+    profiles: ["cron"]
+    volumes: ["./data:/app/data"]
+    env_file: [{ path: .env, required: false }]
+    command: ["python", "scripts/predict_live.py", "--budget", "${TRAV_BUDGET:-100}", "--notify", "${TRAV_NOTIFY:-telegram}"]
+
+  update:
+    image: trav-mvp
+    profiles: ["cron"]
+    volumes: ["./data:/app/data"]
+    command: ["python", "scripts/fetch_atg_sample.py", "--update"]
+
+  telegram:
+    image: trav-mvp
+    profiles: ["bots"]
+    volumes: ["./data:/app/data"]
+    env_file: [{ path: .env, required: false }]
+    command: ["python", "scripts/telegram_bot.py"]
+    restart: unless-stopped
+
+  slack:
+    image: trav-mvp
+    profiles: ["bots"]
+    ports: ["127.0.0.1:3000:3000"]   # lägg en tunnel/proxy framför
+    volumes: ["./data:/app/data"]
+    env_file: [{ path: .env, required: false }]
+    command: ["python", "scripts/slack_bot.py", "--port", "3000"]
+    restart: unless-stopped

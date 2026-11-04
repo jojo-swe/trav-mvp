@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+  <title>Trav MVP</title>
+</head>
+<body>
+  <header>
+    <div class="brand">Trav MVP</div>
+    <div class="sub">Kuponghjälp för atg.se</div>
+  </header>
+
+  <label for="input">Kupong från Trav MVP</label>
+  <textarea id="input" rows="4" spellcheck="false"
+    placeholder="V75 1:3/5-2:4-3:1/2/7-4:6-5:2-6:9-7:11&#10;eller JSON från suggested_rows.json"></textarea>
+
+  <div class="row">
+    <div>
+      <label for="gameType">Spel</label>
+      <select id="gameType">
+        <option value="">Från texten</option>
+        <option>V75</option><option>V85</option><option>V86</option><option>GS75</option>
+        <option>V65</option><option>V64</option><option>V5</option><option>V4</option><option>V3</option>
+      </select>
+    </div>
+    <div>
+      <label for="date">Tävlingsdag</label>
+      <input id="date" type="date">
+    </div>
+    <div>
+      <label for="track">Bankod</label>
+      <input id="track" type="number" min="1" max="99" placeholder="V85/V86">
+    </div>
+  </div>
+
+  <div id="summary" class="summary" hidden></div>
+  <div id="error" class="error" hidden></div>
+
+  <div class="actions">
+    <button id="show" class="primary">Visa checklista på ATG-sidan</button>
+    <button id="xml">Ladda ner ATG-fil (XML)</button>
+    <button id="copy">Kopiera rader</button>
+  </div>
+
+  <p class="fine">
+    Tillägget markerar och visar, men lämnar aldrig in och betalar aldrig.
+    Kontrollera kupongen själv innan du spelar. Filen laddas upp under
+    <b>atg.se/spel/reducerat → lämna fil</b> (inloggad).
+  </p>
+  <script src="coupon.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

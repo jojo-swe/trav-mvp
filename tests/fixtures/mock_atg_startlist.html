@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="sv"><head><meta charset="utf-8"><title>Mock ATG startlista</title></head>
+<body>
+<nav>
+  <button data-test-id="race-menu-leg" aria-pressed="false">1</button>
+  <button data-test-id="race-menu-leg" aria-pressed="true">2</button>
+  <button data-test-id="race-menu-leg" aria-pressed="false">3</button>
+</nav>
+<div data-race-id="2026-11-07_9_5">
+  <table><tbody>
+    <tr data-test-id="horse-row-1"><td><button data-test-id="select-horse-button--startlist" data-start-number="1" data-test-selected="false" data-test-scratched="false" aria-pressed="false">1</button></td></tr>
+    <tr data-test-id="horse-row-2"><td><button data-test-id="select-horse-button--startlist" data-start-number="2" data-test-selected="false" data-test-scratched="false" aria-pressed="false">2</button></td></tr>
+    <tr data-test-id="horse-row-3"><td><button data-test-id="select-horse-button--startlist" data-start-number="3" data-test-selected="false" data-test-scratched="true" aria-pressed="false" disabled>3</button></td></tr>
+    <tr data-test-id="horse-row-4"><td><button data-test-id="select-horse-button--startlist" data-start-number="4" data-test-selected="true" data-test-scratched="false" aria-pressed="true">4</button></td></tr>
+    <tr data-test-id="horse-row-5"><td><button data-test-id="select-horse-button--startlist" data-start-number="5" data-test-selected="false" data-test-scratched="false" aria-pressed="false">5</button></td></tr>
+  </tbody></table>
+</div>
+<button id="submit">Lämna in</button>
+<script>
+  document.querySelectorAll('[data-test-id="select-horse-button--startlist"]').forEach(b => b.addEventListener("click", () => {
+    const on = b.getAttribute("data-test-selected") !== "true";
+    b.setAttribute("data-test-selected", String(on)); b.setAttribute("aria-pressed", String(on));
+  }));
+  document.getElementById("submit").addEventListener("click", () => { window.SUBMITTED = true; });
+</script>
+</body></html>

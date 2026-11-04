@@ -45,13 +45,13 @@ class RowsFromGameTest(unittest.TestCase):
             suffixes=("_csv", "_api"),
         )
         self.assertEqual(len(merged), len(sample))
+        # Stickprovet byggdes när galopperade/diskade hästar slängdes. Fältstorlek
+        # och normaliserad marknad skiljer sig därför i lopp med diskningar.
         for column in (
             "horse_name",
             "final_odds",
-            "market_implied_prob",
             "won",
             "place",
-            "field_size",
             "life_win_pct",
             "trainer_win_pct_ytd",
             "driver_win_pct_ytd",
@@ -68,6 +68,20 @@ class RowsFromGameTest(unittest.TestCase):
                 (left - right).abs().max() < 1e-5,
                 f"{column} max diff {(left - right).abs().max()}",
             )
+        extra = parsed.groupby("race_id").size() - sample.groupby("race_id").size()
+        dq = parsed[parsed["disqualified"] == 1].groupby("race_id").size()
+        self.assertTrue((extra.reindex(dq.index) == dq).all())
+        sums = parsed.groupby("race_id")["market_implied_prob"].sum()
+        self.assertTrue(((sums - 1.0).abs() < 1e-3).all())
+        favourite = parsed[(parsed["race_id"] == "2025-10-25_7_7") & (parsed["start_number"] == 11)]
+        self.assertEqual(len(favourite), 1)
+        self.assertEqual(int(favourite["won"].iloc[0]), 0)
+        self.assertEqual(int(favourite["place"].iloc[0]), 0)
+        self.assertEqual(int(favourite["galloped"].iloc[0]), 1)
+        self.assertFalse(
+            (parsed["market_share_pool"] - parsed["market_implied_prob"]).abs().max() < 1e-6,
+            "poolandelen får inte vara en kopia av vinnaroddsen",
+        )
         laredo = parsed[parsed["horse_name"] == "Laredo Boko"]
         self.assertEqual(len(laredo), 1)
         self.assertAlmostEqual(float(laredo["market_share_pool"].iloc[0]), 29 / 10000)

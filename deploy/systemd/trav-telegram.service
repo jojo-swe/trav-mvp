@@ -1,0 +1,15 @@
+[Unit]
+Description=Trav MVP – Telegram-bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/trav-mvp
+EnvironmentFile=/etc/trav-mvp.env
+ExecStart=/opt/trav-mvp/.venv/bin/python scripts/telegram_bot.py
+Restart=on-failure
+RestartSec=15
+User=trav
+
+[Install]
+WantedBy=multi-user.target
