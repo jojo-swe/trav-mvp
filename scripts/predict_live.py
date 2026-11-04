@@ -51,7 +51,8 @@ from fetch_atg_sample import (  # noqa: E402
 from mvp_core import load_or_train, score_starters  # noqa: E402
 from news_signal import gather_news  # noqa: E402
 from decision_layer import RowCandidate, decide, source_text  # noqa: E402
-from tips import tips_summary  # noqa: E402
+from tips import ROW_PRICE, build_system, leg_tips, tips_summary  # noqa: E402
+import reduction  # noqa: E402
 import atg_export  # noqa: E402
 import notify as notifier  # noqa: E402
 
@@ -379,6 +380,9 @@ def apply_news_adjustments(scored: pd.DataFrame, adjustments: dict[str, float]) 
     out["model_p"] = adjusted * scale
     market = pd.to_numeric(out["market_p"], errors="coerce")
     out["value"] = out["model_p"] / market
+    if "pool_share" in out.columns:
+        pool = pd.to_numeric(out["pool_share"], errors="coerce")
+        out["pool_value"] = out["model_p"] / pool.where(pool > 0)
     return out
 
 
@@ -990,6 +994,78 @@ def render_tips_section(tips: dict, warnings: list[str], exports: dict) -> list[
     return lines
 
 
+def ranked_by_leg(scored: pd.DataFrame) -> dict[int, list[dict]]:
+    out: dict[int, list[dict]] = {}
+    for leg, group in scored.groupby("leg"):
+        out[int(leg)] = [
+            {
+                "start_number": int(row.start_number),
+                "p": float(row.model_p),
+                "pool_share": None if pd.isna(row.pool_share) else float(row.pool_share),
+            }
+            for row in group.sort_values("model_p", ascending=False).itertuples()
+        ]
+    return out
+
+
+def build_reduction(
+    scored: pd.DataFrame,
+    tips: dict,
+    *,
+    game_type: str,
+    budget: float,
+    mode: str = "prob",
+    rules: "reduction.Rules | None" = None,
+    full_budget: float | None = None,
+) -> dict | None:
+    """Reducerat system. Utan regler: automatisk sökning inom budget."""
+    price = ROW_PRICE.get(game_type.upper(), 1.0)
+    ranked = ranked_by_leg(scored)
+
+    def build(amount: float) -> list[dict]:
+        return build_system(leg_tips(scored), game_type=game_type, budget=amount, mode=mode)["legs"]
+
+    if rules is None or not rules.active():
+        return reduction.auto_reduce(
+            build, ranked, budget=budget, row_price=price, plain_p=tips["system"]["p_all_correct"]
+        )
+    legs = build(full_budget or budget * 4)
+    result = reduction.reduce_system(legs, ranked, rules, row_price=price)
+    result["base_legs"] = legs
+    # Jämför med ett vanligt system som kostar lika mycket som det reducerade.
+    result["plain_p_all_correct"] = build_system(
+        leg_tips(scored), game_type=game_type, budget=max(result["cost_sek"], price), mode=mode
+    )["p_all_correct"]
+    result["over_budget"] = result["cost_sek"] > budget + 1e-9
+    result["better_than_plain"] = result["p_all_correct"] > result["plain_p_all_correct"]
+    return result
+
+
+def render_reduction(red: dict | None, xml_path: str | None) -> list[str]:
+    lines = ["", "════════════════════════════════════════", "REDUCERAT SYSTEM", "════════════════════════════════════════"]
+    if not red:
+        lines.append("Inget reducerat system fick plats i budgeten.")
+        return lines
+    base = "-".join(f"{l['leg']}:{'/'.join(map(str, l['numbers']))}" for l in red["base_legs"])
+    lines += [
+        f"Grundsystem: {base}  ({red['n_full']} rader, {red['cost_full_sek']:.2f} kr)",
+        f"Villkor: {red['rules']}",
+        (
+            f"Kvar: {red['n_rows']} rader = {red['cost_sek']:.2f} kr i {red['n_coupons']} kuponger. "
+            f"Chans alla rätt {red['p_all_correct']:.2%} (vanligt system för samma pengar: "
+            f"{red['plain_p_all_correct']:.2%})."
+        ),
+        "Märkning: " + "  ".join(f"{k}={v}" for k, v in sorted(red["labels"].items(), key=lambda kv: [int(x) for x in kv[0].split(':')])),
+    ]
+    if red.get("over_budget"):
+        lines.append("⚠ Kostar mer än budgeten. Skärp villkoren eller sänk --full-budget.")
+    if not red.get("better_than_plain"):
+        lines.append("Reduceringen ger inte högre chans än ett vanligt system här. Välj det vanliga om du vill maximera chansen.")
+    if xml_path:
+        lines.append(f"ATG-fil med alla kuponger: {xml_path}")
+    return lines
+
+
 def analyze_game(
     hit: VGameHit,
     game: dict,
@@ -1040,6 +1116,17 @@ def main(argv: list[str] | None = None) -> int:
         default="prob",
         help="prob = maximal chans för alla rätt, value = föredra understreckade hästar.",
     )
+    parser.add_argument(
+        "--reduce",
+        action="store_true",
+        help="Bygg också ett reducerat system. Utan egna villkor väljs det automatiskt inom budget.",
+    )
+    parser.add_argument("--abc", default=None, help='ABC-villkor, t.ex. "A>=5,C<=1" (A = avdelningens etta).')
+    parser.add_argument("--min-base", type=int, default=None, help="Minst så många utgångshästar (modellens etta) per rad.")
+    parser.add_argument("--max-base", type=int, default=None, help="Högst så många utgångshästar per rad.")
+    parser.add_argument("--points", default=None, help="Radens poängsumma (chans i procent), t.ex. 250-400.")
+    parser.add_argument("--payout", default=None, help="Streckindex 1/∏streck, t.ex. 5000-200000.")
+    parser.add_argument("--full-budget", type=float, default=None, help="Grundsystemets budget före reducering.")
     parser.add_argument("--max-rows", type=int, default=50, help="Max antal rankade rader (standard 50).")
     parser.add_argument("--candidates-per-leg", type=int, default=4, help="Topphästar per avdelning i rankningen.")
     parser.add_argument("--news", action="store_true", help="Sök nyheter om skador/strykningar (av som standard).")
@@ -1055,6 +1142,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.days < 1:
         print("days måste vara minst 1", file=sys.stderr)
         return 2
+    try:
+        reduce_rules = reduction.Rules(
+            abc=reduction.parse_abc(args.abc),
+            min_base=args.min_base,
+            max_base=args.max_base,
+            points=reduction.parse_interval(args.points),
+            payout=reduction.parse_interval(args.payout),
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    want_reduction = args.reduce or reduce_rules.active()
     notify_channels = {c.strip().lower() for c in args.notify.split(",") if c.strip()}
     if notify_channels - {"telegram", "slack"}:
         print("--notify tar telegram och/eller slack", file=sys.stderr)
@@ -1179,6 +1278,31 @@ def main(argv: list[str] | None = None) -> int:
     warnings = collect_warnings(scored, evaluation.metrics, hit.date, news)
     trackcode = _trackcode(game, rows)
     exports = write_exports(hit=hit, tips=tips, scored=scored, trackcode=trackcode, out_dir=LIVE_DIR)
+    reduced = None
+    reduced_xml = None
+    if want_reduction and not spec["combo"]:
+        try:
+            reduced = build_reduction(
+                scored, tips, game_type=hit.game_type, budget=args.budget, mode=args.mode,
+                rules=reduce_rules, full_budget=args.full_budget,
+            )
+        except ValueError as exc:
+            warnings.append(f"Reducering: {exc}")
+        if reduced and reduced["n_rows"] and not reduced["too_many_coupons"] and atg_export.xml_supported(hit.game_type):
+            reserves = {leg["leg"]: leg["reserves"] for leg in tips["system"]["legs"]}
+            try:
+                xml = atg_export.to_atg_xml(
+                    [atg_export.Coupon(c, reserves) for c in reduced["coupons"]],
+                    game_type=hit.game_type, date=hit.date, trackcode=trackcode,
+                )
+                path = LIVE_DIR / atg_export.atg_filename(xml, hit.game_type, hit.date, prefix="trav-mvp-reducerat")
+                for old in LIVE_DIR.glob(f"trav-mvp-reducerat_{hit.game_type}_{hit.date}_*.xml"):
+                    old.unlink(missing_ok=True)
+                path.write_text(xml, encoding="utf-8")
+                reduced_xml = str(path)
+                exports["files"]["atg_xml_reduced"] = reduced_xml
+            except atg_export.ExportError as exc:
+                warnings.append(f"Reducerad ATG-fil skrevs inte: {exc}")
     append_odds_snapshot(scored, hit)
     legs_open = sum(1 for leg in suggestion["legs"] if not leg["bank"])
     decision = decide(
@@ -1209,7 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
         decision=decision,
         drift=drift,
         paths=paths,
-        extra_lines=render_tips_section(tips, warnings, exports),
+        extra_lines=render_tips_section(tips, warnings, exports)
+        + (render_reduction(reduced, reduced_xml) if want_reduction else []),
     )
     text_path.write_text(report, encoding="utf-8")
     payload = {
@@ -1238,6 +1363,9 @@ def main(argv: list[str] | None = None) -> int:
             str(int(leg)): src for leg, src in scored.groupby("leg")["market_source"].first().items()
         },
         "system": tips["system"],
+        "reduced": None
+        if not reduced
+        else {k: v for k, v in reduced.items() if k not in ("base_legs",)} | {"base_legs": reduced["base_legs"]},
         "spikes": tips["spikes"],
         "value_horses": tips["value_horses"],
         "tips_legs": tips["legs"],

@@ -79,7 +79,7 @@
       if (!btn) continue;
       if (isScratched(btn)) { scratched.push(n); continue; }
       btn.classList.add(HILITE);
-      targets.push({ leg: info.leg.leg, number: n, el: btn });
+      targets.push({ leg: info.leg.leg, number: n, el: btn, raceId: info.raceId });
     }
     return { targets, scratched };
   }
@@ -95,53 +95,87 @@
 
   function numberButtons(scope) {
     const out = [];
-    for (const el of scope.querySelectorAll("button,[role=button],[role=checkbox],label")) {
+    const nodes = scope.querySelectorAll ? scope.querySelectorAll("button,[role=button],[role=checkbox],label") : [];
+    for (const el of nodes) {
       if (el.closest(`#${PANEL_ID}`)) continue;
+      // Avdelningsflikar, menyer och insatsknappar är inte hästar.
+      if (el.closest("nav,[role=tablist],[role=menu],[data-test-id*=menu],[data-test-id*=stake],[data-test-id*=multiplier]")) continue;
       if (/^\d{1,2}$/.test(textOf(el))) out.push(el);
+    }
+    return out;
+  }
+
+  function headingLeg(el) {
+    if (el.closest(`#${PANEL_ID}`)) return null;
+    const attr = `${el.getAttribute("data-test-id") || ""} ${el.getAttribute("data-testid") || ""}`;
+    const am = attr.match(/(?:leg|race|avd)[-_ ]?(\d{1,2})\b/i);
+    if (am) return Number(am[1]);
+    if (el.children.length <= 3) {
+      const t = textOf(el);
+      const tm = t.match(/^(?:Avd(?:elning)?\.?|Lopp|V\d{2}[-:]?)\s*(\d{1,2})\b/i);
+      if (tm && t.length < 40) return Number(tm[1]);
+    }
+    return null;
+  }
+
+  // Knappar som hör till en rubrik: i rubrikens egen behållare om den bara
+  // har en avdelning, annars syskonen fram till nästa avdelningsrubrik.
+  function legButtons(head, isHead) {
+    let box = head;
+    for (let i = 0; i < 6 && box.parentElement; i += 1) {
+      box = box.parentElement;
+      const heads = [...box.querySelectorAll("*")].filter(isHead);
+      if (heads.length > 1) break;
+      const buttons = numberButtons(box);
+      if (buttons.length >= 5) return buttons;
+    }
+    const out = [];
+    let node = head.nextElementSibling;
+    while (node && !isHead(node) && ![...node.querySelectorAll("*")].some(isHead)) {
+      out.push(...numberButtons(node));
+      node = node.nextElementSibling;
     }
     return out;
   }
 
   function legContainers() {
     const found = new Map();
-    const heads = document.querySelectorAll("h1,h2,h3,h4,h5,[role=heading],[data-test-id],[data-testid]");
+    const heads = [...document.querySelectorAll("h1,h2,h3,h4,h5,[role=heading],[data-test-id],[data-testid]")]
+      .filter((el) => headingLeg(el) !== null);
+    const headSet = new Set(heads);
+    const isHead = (el) => headSet.has(el);
     for (const el of heads) {
-      if (el.closest(`#${PANEL_ID}`)) continue;
-      const attr = `${el.getAttribute("data-test-id") || ""} ${el.getAttribute("data-testid") || ""}`;
-      let leg = null;
-      const am = attr.match(/(?:leg|race|avd)[-_ ]?(\d{1,2})\b/i);
-      if (am) leg = Number(am[1]);
-      if (leg === null && el.children.length <= 3) {
-        const t = textOf(el);
-        const tm = t.match(/^(?:Avd(?:elning)?\.?|Lopp|V\d{2}[-:]?)\s*(\d{1,2})\b/i);
-        if (tm && t.length < 40) leg = Number(tm[1]);
+      const leg = headingLeg(el);
+      if (leg < 1 || leg > 8 || found.has(leg)) continue;
+      const buttons = legButtons(el, isHead);
+      if (buttons.length >= 2) found.set(leg, buttons);
+    }
+    // Samma knapp får aldrig höra till två avdelningar.
+    const owner = new Map();
+    for (const [leg, buttons] of found) {
+      for (const b of buttons) {
+        if (owner.has(b) && owner.get(b) !== leg) { found.delete(leg); found.delete(owner.get(b)); }
+        owner.set(b, leg);
       }
-      if (leg === null || leg < 1 || leg > 8 || found.has(leg)) continue;
-      let box = el;
-      for (let i = 0; i < 6 && box; i += 1) {
-        if (numberButtons(box).length >= 5) break;
-        box = box.parentElement;
-      }
-      if (box && numberButtons(box).length >= 5) found.set(leg, box);
     }
     return found;
   }
 
   function fallbackTargets(coupon) {
-    const boxes = legContainers();
+    const legs = legContainers();
     const targets = [];
     for (const l of coupon.legs) {
-      const box = boxes.get(l.leg);
-      if (!box) continue;
-      for (const btn of numberButtons(box)) {
+      const buttons = legs.get(l.leg);
+      if (!buttons) continue;
+      for (const btn of buttons) {
         const n = Number(textOf(btn));
         if (l.numbers.includes(n)) {
           btn.classList.add(HILITE);
-          targets.push({ leg: l.leg, number: n, el: btn });
+          targets.push({ leg: l.leg, number: n, el: btn, raceId: null });
         }
       }
     }
-    return { legsFound: boxes.size, targets };
+    return { legsFound: legs.size, targets };
   }
 
   // ---------- gemensamt ----------
@@ -168,19 +202,37 @@
     }
     const fb = fallbackTargets(coupon);
     const want = coupon.legs.reduce((a, l) => a + l.numbers.length, 0);
+    // I reservläget klickar vi bara om varje häst hittades exakt en gång.
+    const exact = fb.targets.length === want && fb.legsFound === coupon.legs.length;
     return {
       mode: fb.legsFound ? "fallback" : "none",
       openLeg: null,
-      targets: fb.targets,
+      targets: exact ? fb.targets : [],
       message: fb.legsFound
         ? `Hittade ${fb.legsFound} avdelningar och ${fb.targets.length}/${want} hästar på sidan.`
+          + (exact ? "" : " Sidan går inte att läsa säkert: bocka av i checklistan i stället.")
         : "Hittade ingen kupong på sidan. Öppna spelet på atg.se, eller använd checklistan.",
     };
+  }
+
+  // Sidan kan ha bytt avdelning sedan markeringen. Kontrollera varje knapp igen.
+  function stillValid(t) {
+    if (!t.el.isConnected) return false;
+    if (t.raceId) {
+      const box = t.el.closest("[data-race-id]");
+      if (!box || box.getAttribute("data-race-id") !== t.raceId) return false;
+      if (Number(t.el.getAttribute("data-start-number")) !== t.number) return false;
+      return true;
+    }
+    return Number(textOf(t.el)) === t.number;
   }
 
   function clickTargets(targets) {
     let clicked = 0;
     const failed = [];
+    if (targets.some((t) => !stillValid(t))) {
+      return Promise.resolve({ clicked: 0, failed: targets.map((t) => t.number), stale: true });
+    }
     for (const t of targets) {
       if (!safeToClick(t.el) || isSelected(t.el) || isScratched(t.el)) continue;
       t.el.click();
@@ -271,7 +323,13 @@
     find.addEventListener("click", refresh);
     click.addEventListener("click", async () => {
       click.disabled = true;
-      const { clicked, failed } = await clickTargets(last.targets);
+      const { clicked, failed, stale } = await clickTargets(last.targets);
+      if (stale) {
+        refresh();
+        status.textContent = "Sidan ändrades sedan markeringen. Inget klickades. Kontrollera och försök igen.";
+        click.disabled = last.targets.length === 0;
+        return;
+      }
       const legs = [...new Set(last.targets.map((t) => t.leg))];
       if (!failed.length) legs.forEach((leg) => { done.add(leg); legRows.get(leg)?.classList.add("tm-legdone"); });
       status.textContent = failed.length

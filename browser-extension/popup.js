@@ -5,11 +5,17 @@ const $ = (id) => document.getElementById(id);
 const store = (typeof browser !== "undefined" && browser.storage) ? browser.storage : chrome.storage;
 const tabsApi = (typeof browser !== "undefined" && browser.tabs) ? browser.tabs : chrome.tabs;
 
+// Värden i inklistrad JSON vinner över fälten, som kan ligga kvar från förra veckan.
 function current() {
   const parsed = TravCoupon.parseInput($("input").value);
-  const gameType = $("gameType").value || parsed.gameType;
-  const date = $("date").value || parsed.date;
-  return { ...parsed, gameType, date, trackcode: Number($("track").value) || parsed.trackcode || null };
+  if (parsed.gameType && parsed.gameType !== $("gameType").value && $("input").value.trim().startsWith("{")) {
+    $("gameType").value = parsed.gameType;
+  }
+  if (parsed.date) $("date").value = parsed.date;
+  if (parsed.trackcode) $("track").value = parsed.trackcode;
+  const gameType = parsed.gameType || $("gameType").value;
+  const date = parsed.date || $("date").value;
+  return { ...parsed, gameType, date, trackcode: parsed.trackcode || Number($("track").value) || null };
 }
 
 function showError(message) {
@@ -23,7 +29,7 @@ function refresh() {
     const c = current();
     const lines = c.legs.map((l) => `Avd ${l.leg}: ${l.numbers.join(", ")}`);
     const expected = TravCoupon.LEGS[c.gameType];
-    let head = `${c.gameType || "?"} · ${TravCoupon.rowCount(c.legs)} rader`;
+    let head = `${c.gameType || "?"} · ${c.date || "datum saknas"} · bankod ${c.trackcode || "–"} · ${TravCoupon.rowCount(c.legs)} rader`;
     if (expected && expected !== c.legs.length) head += ` · VARNING: ${c.gameType} har ${expected} avdelningar`;
     $("summary").textContent = [head, ...lines].join("\n");
     $("summary").hidden = false;

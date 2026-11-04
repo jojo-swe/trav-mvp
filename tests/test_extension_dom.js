@@ -60,6 +60,28 @@ const show = (page, input) => page.evaluate((text) => {
   await page.click("#trav-mvp-panel .tm-primary");
   assert.strictEqual(await page.evaluate(() => !!window.SUBMITTED), false);
 
+  // Platt sida: alla avdelningar under samma förälder. Bara rätt avdelning får klickas.
+  await load(page, "mock_flat_coupon.html");
+  await show(page, "V3 1:2-2:4-3:6");
+  status = await page.textContent("#trav-mvp-panel .tm-status");
+  assert.match(status, /3 avdelningar och 3\/3/);
+  await page.click("#trav-mvp-panel .tm-primary");
+  const flat = await page.$$eval("h3", (hs) => hs.map((h) =>
+    h.textContent + ":" + [...h.nextElementSibling.querySelectorAll("button.selected")].map((b) => b.textContent).join(",")));
+  assert.deepStrictEqual(flat, ["Avd 1:2", "Avd 2:4", "Avd 3:6"]);
+  assert.strictEqual(await page.evaluate(() => window.STAKE || null), null);
+
+  // Avdelningen byts mellan markering och klick: inget får klickas.
+  await load(page, "mock_atg_startlist.html");
+  await show(page, json);
+  await page.evaluate(() => document.querySelector("[data-race-id]").setAttribute("data-race-id", "2026-11-07_9_6"));
+  await page.click("#trav-mvp-panel .tm-primary");
+  await page.waitForTimeout(100);
+  status = await page.textContent("#trav-mvp-panel .tm-status");
+  assert.match(status, /Inget klickades|finns inte i kupongen/);
+  const after = await page.$$eval('[data-test-selected="true"]', (els) => els.map((e) => e.dataset.startNumber));
+  assert.deepStrictEqual(after, ["4"]);
+
   await browser.close();
   console.log("extension dom tests: ok");
 })().catch((err) => { console.error(err); process.exit(1); });

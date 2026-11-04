@@ -98,6 +98,21 @@ class SystemTest(unittest.TestCase):
         self.assertEqual(prob["legs"][0]["numbers"], [1, 3])
         self.assertIn(2, value["legs"][0]["numbers"])
 
+    def test_value_mode_keeps_strong_spike_on_top_horse(self):
+        legs = [[(0.50, 0.62), (0.27, 0.05), (0.23, 0.33)], [(0.5, 0.5), (0.3, 0.3), (0.2, 0.2)]]
+        tips = leg_tips(_scored(legs))
+        self.assertEqual(tips[0].spike_level, "stark")
+        system = build_system(tips, game_type="V3", budget=10, mode="value")
+        self.assertEqual(system["legs"][0]["numbers"], [1])
+
+    def test_news_adjustment_updates_pool_value(self):
+        from predict_live import apply_news_adjustments
+
+        scored = _scored([[(0.5, 0.5), (0.5, 0.25)]])
+        out = apply_news_adjustments(scored, {"H1-1": 0.5})
+        expected = out["model_p"] / out["pool_share"]
+        self.assertTrue(np.allclose(out["pool_value"], expected))
+
     def test_correct_distribution_sums_to_one(self):
         dist = correct_distribution([0.8, 0.5, 0.3])
         self.assertAlmostEqual(sum(dist), 1.0)

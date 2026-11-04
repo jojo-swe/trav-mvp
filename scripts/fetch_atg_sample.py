@@ -36,6 +36,7 @@ HISTORY_JSONL = HISTORY_DIR / "starters.jsonl"
 DONE_RACES = HISTORY_DIR / "done_races.txt"
 SEEN_HORSES = HISTORY_DIR / "seen_horses.txt"
 TARGET_HORSES = HISTORY_DIR / "target_horses.txt"
+FAILED_DAYS = HISTORY_DIR / "failed_days.txt"
 LIVE_DIR = ROOT / "data" / "live"
 STOCKHOLM = ZoneInfo("Europe/Stockholm")
 API_HOST = "www.atg.se"
@@ -459,6 +460,8 @@ def rows_from_game(
                     "market_share_pool": None if market_share is None else round(market_share, 6),
                     "market_share_missing": 1 if market_share is None else 0,
                     "vinnare_odds_raw": (pools.get("vinnare") or {}).get("odds"),
+                    "plats_odds_min": _odds100((pools.get("plats") or {}).get("minOdds")),
+                    "plats_odds_max": _odds100((pools.get("plats") or {}).get("maxOdds")),
                     "bet_distribution_raw": vdist,
                     "life_starts": life.get("starts") or 0,
                     "life_win_pct": (life.get("winPercentage") or 0) / 10000.0,
@@ -480,6 +483,14 @@ def rows_from_game(
                 }
             )
     return rows
+
+
+def _odds100(raw):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return round(value / 100.0, 2) if value >= 100 else None
 
 
 def history_from_csv(path: Path | None = None) -> dict[str, list[tuple]]:
@@ -1162,6 +1173,16 @@ def fetch_race_into_history(
     return len(rows)
 
 
+def _mark_failed_day(day_s: str, failed: bool) -> None:
+    days = _read_ids(FAILED_DAYS)
+    if failed:
+        days.add(day_s)
+    else:
+        days.discard(day_s)
+    FAILED_DAYS.parent.mkdir(parents=True, exist_ok=True)
+    FAILED_DAYS.write_text("".join(f"{d}\n" for d in sorted(days)), encoding="utf-8")
+
+
 def iter_history_days(start: date, end: date):
     """Dagar från nyast till äldst, inklusive båda ändar."""
     current = end
@@ -1192,6 +1213,7 @@ def expand_history(start: date, end: date, target: set[str] | None = None) -> No
             calendar = get(f"calendar/day/{day_s}")
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
             print(f"{day_s} kalender fel: {exc}", flush=True)
+            _mark_failed_day(day_s, True)
             continue
         race_ids = swedish_result_race_ids(calendar)
         new_rows = 0
@@ -1202,6 +1224,8 @@ def expand_history(start: date, end: date, target: set[str] | None = None) -> No
             added = fetch_race_into_history(race_id, done, seen)
             fetched += 1
             new_rows += added
+        # Lopp som inte gick att hämta saknas i done: dagen provas igen nästa gång.
+        _mark_failed_day(day_s, any(race_id not in done for race_id in race_ids))
         hit = len(target & seen) if target else 0
         coverage = (hit / len(target)) if target else 0.0
         extra = f" täckning={hit}/{len(target)}={coverage:.1%}" if target else ""
@@ -1341,6 +1365,10 @@ def expand_main(argv: list[str]) -> int:
         last = history_last_date()
         if last is not None:
             args.from_date = (last + timedelta(days=1)).isoformat()
+            failed = sorted(_read_ids(FAILED_DAYS))
+            if failed and failed[0] < args.from_date:
+                print(f"Hämtar om {len(failed)} dagar som misslyckades förra gången.", flush=True)
+                args.from_date = failed[0]
             if not args.to_date:
                 args.to_date = (stockholm_today() - timedelta(days=1)).isoformat()
             if args.from_date > args.to_date:

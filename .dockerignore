@@ -11,3 +11,9 @@ data/model_cache/
 data/odds_snapshots.jsonl
 data/calibration_history.jsonl
 .recall/
+*.pem
+*.key
+secrets/
+*.local
+*.local.*
+*.log

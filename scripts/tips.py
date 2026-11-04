@@ -165,8 +165,12 @@ def build_system(
     """
     price = ROW_PRICE.get(game_type.upper(), 1.0)
     candidates = [sorted(t.ranked, key=lambda h: _order_key(h, mode), reverse=True) for t in tips]
-    chosen = [[c[0]] for c in candidates]
     locked = [t.spike_level == "stark" for t in tips]
+    # En stark spik är alltid avdelningens högsta chans, även i value-läget.
+    for i, tip in enumerate(tips):
+        if locked[i]:
+            candidates[i] = [tip.top] + [h for h in candidates[i] if h is not tip.top]
+    chosen = [[c[0]] for c in candidates]
 
     def rows() -> int:
         return int(np.prod([len(c) for c in chosen])) if chosen else 0

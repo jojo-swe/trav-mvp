@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="sv"><head><meta charset="utf-8"><title>Platt kupong</title></head>
+<body><main>
+  <h3>Avd 1</h3><div class="row"><button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button></div>
+  <h3>Avd 2</h3><div class="row"><button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button></div>
+  <h3>Avd 3</h3><div class="row"><button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button></div>
+  <div data-test-id="stake-picker"><button>1</button><button>2</button><button>5</button><button>10</button><button>20</button></div>
+</main>
+<script>
+  document.querySelectorAll(".row button").forEach(b => b.addEventListener("click", () => b.classList.toggle("selected")));
+  document.querySelectorAll('[data-test-id="stake-picker"] button').forEach(b => b.addEventListener("click", () => { window.STAKE = b.textContent; }));
+</script>
+</body></html>

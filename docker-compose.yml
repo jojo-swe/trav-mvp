@@ -6,7 +6,8 @@ services:
   gui:
     build: .
     image: trav-mvp
-    ports: ["8501:8501"]
+    # Bara lokalt: GUI:t har ingen inloggning och kan skicka notiser med dina nycklar.
+    ports: ["127.0.0.1:8501:8501"]
     volumes: ["./data:/app/data"]
     env_file: [{ path: .env, required: false }]
     restart: unless-stopped
@@ -35,7 +36,7 @@ services:
   slack:
     image: trav-mvp
     profiles: ["bots"]
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]   # lägg en tunnel/proxy framför
     volumes: ["./data:/app/data"]
     env_file: [{ path: .env, required: false }]
     command: ["python", "scripts/slack_bot.py", "--port", "3000"]

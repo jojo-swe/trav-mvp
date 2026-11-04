@@ -93,11 +93,16 @@ def run_tips(game_type: str | None, budget: float | None, mode: str) -> tuple[li
         argv += ["--game-type", game_type]
     if budget:
         argv += ["--budget", str(budget)]
-    code = predict_live.main(argv)
     payload_path = LIVE_DIR / "suggested_rows.json"
+    # En misslyckad körning skriver ingen ny fil. Ta bort den gamla först så
+    # att förra omgångens tips aldrig skickas som nya.
+    payload_path.unlink(missing_ok=True)
+    code = predict_live.main(argv)
     if not payload_path.exists():
-        return [f"Ingen analys (kod {code})."], None
+        return [f"Ingen analys (kod {code}). Kontrollera att ATG svarar och att historiken finns."], None
     payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    if code not in (0, 3, 4):
+        return [f"Analysen misslyckades (kod {code})."], None
     lines = notifier.summary_lines(payload)
     xml = ((payload.get("exports") or {}).get("files") or {}).get("atg_xml")
     return lines, (Path(xml) if xml and payload.get("found") else None)
