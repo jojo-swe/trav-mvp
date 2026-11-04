@@ -26,3 +26,6 @@ logs/
 *.pem
 *.key
 secrets/
+
+# Recall: lokal sessionslogg
+.recall/
