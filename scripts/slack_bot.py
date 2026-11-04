@@ -30,7 +30,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import notify as notifier  # noqa: E402
-from telegram_bot import HELP, parse_tips_args, run_tips  # noqa: E402
+from telegram_bot import HELP, parse_race_args, parse_tips_args, run_race, run_tips  # noqa: E402
 
 MAX_AGE_S = 300
 _lock = threading.Lock()  # en analys åt gången
@@ -49,7 +49,12 @@ def verify_signature(secret: str, timestamp: str, body: bytes, signature: str, n
 
 
 def _respond_later(response_url: str, text: str) -> None:
-    lines, _xml = run_tips(*_args(text))
+    words = text.split()
+    if words and words[0].lower() == "lopp":
+        race, bet, budget, _error = parse_race_args(words[1:])
+        lines, _xml = run_race(race, bet, budget)
+    else:
+        lines, _xml = run_tips(*_args(text))
     body = "\n".join(lines)
     payload = {"response_type": "in_channel", "text": body.splitlines()[0] if body else "Trav MVP",
                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": f"```{body[:2900]}```"}}]}
@@ -99,7 +104,11 @@ class Handler(BaseHTTPRequestHandler):
         if text.lower() in ("", "hjalp", "help"):
             self._reply(200, {"response_type": "ephemeral", "text": HELP.replace("/tips", form.get("command", "/tips"))})
             return
-        _game, _budget, _mode, error = parse_tips_args(text.split())
+        words = text.split()
+        if words and words[0].lower() == "lopp":
+            error = parse_race_args(words[1:])[3]
+        else:
+            error = parse_tips_args(words)[3]
         if error:
             self._reply(200, {"response_type": "ephemeral", "text": error})
             return

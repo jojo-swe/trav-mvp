@@ -40,7 +40,9 @@ from fetch_atg_sample import (  # noqa: E402
     stockholm_today,
 )
 from mvp_core import load_or_train  # noqa: E402
-from predict_live import DISCLAIMER, analyze_game, load_game_file  # noqa: E402
+from predict_live import DISCLAIMER, analyze_game, build_reduction, load_game_file  # noqa: E402
+import reduction  # noqa: E402
+import single_race as sr  # noqa: E402
 from tips import ROW_PRICE, correct_distribution  # noqa: E402
 
 st.set_page_config(page_title="Trav MVP", page_icon="🐎", layout="wide", initial_sidebar_state="auto")
@@ -245,7 +247,7 @@ def render_game(budget: float, mode: str):
             st.download_button(
                 "⬇ ATG-fil (XML) för Filinlämning",
                 xml,
-                file_name=atg_export.atg_filename(xml, hit.game_type, hit.date),
+                on_click="ignore", file_name=atg_export.atg_filename(xml, hit.game_type, hit.date),
                 mime="application/xml",
                 width="stretch",
                 type="primary",
@@ -260,14 +262,14 @@ def render_game(budget: float, mode: str):
         st.download_button(
             "⬇ JSON till webbläsartillägget",
             json.dumps(payload, ensure_ascii=False, indent=2),
-            file_name=f"coupon_{hit.game_id}.json",
+            on_click="ignore", file_name=f"coupon_{hit.game_id}.json",
             mime="application/json",
             width="stretch",
         )
         st.download_button(
             "⬇ Textlista",
             atg_export.to_paste_text(legs_for_export, hit.game_type),
-            file_name=f"coupon_{hit.game_id}.txt",
+            on_click="ignore", file_name=f"coupon_{hit.game_id}.txt",
             width="stretch",
         )
         channels = notifier.configured_channels()
@@ -365,6 +367,111 @@ def render_game(budget: float, mode: str):
     if st.button("Återställ till modellens förslag"):
         st.session_state.pop(key, None)
         st.rerun()
+
+    render_reduction_section(hit, analysis, budget, mode)
+    render_single_race_section(hit, analysis)
+
+
+def render_reduction_section(hit, analysis: dict, budget: float, mode: str) -> None:
+    st.subheader("Reducera")
+    st.caption(
+        "Bygg ett större system och behåll bara raderna som uppfyller villkoren. Billigare, men du kan "
+        "missa vinnarraden även om alla vinnare finns med. A = avdelningens etta och hästar nära den, "
+        "B = rimliga, C = chansbud."
+    )
+    if hit.game_type in ("DD", "LD"):
+        st.caption("Reducering gäller V-spel, inte dubbel.")
+        return
+    c1, c2 = st.columns(2)
+    auto = c1.toggle("Välj villkor automatiskt inom budget", value=True)
+    rules = None
+    full_budget = None
+    if not auto:
+        abc = c1.text_input("ABC-villkor", value="A>=5,C<=1", help="Exempel: A>=5,C<=1 eller B=2")
+        min_base = c1.number_input("Minst antal utgångshästar (0 = av)", min_value=0, max_value=8, value=0)
+        points = c2.text_input("Poängintervall (tomt = av)", value="", help="Poäng = chans i procent. Exempel 250-400")
+        payout = c2.text_input("Streckindex (tomt = av)", value="", help="1/∏streck. Låga = favoritrader")
+        full_budget = c2.number_input("Grundsystemets budget (kr)", min_value=10, max_value=100000, value=int(budget * 4), step=10)
+        try:
+            rules = reduction.Rules(
+                abc=reduction.parse_abc(abc),
+                min_base=int(min_base) or None,
+                points=reduction.parse_interval(points),
+                payout=reduction.parse_interval(payout),
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+    state_key = f"red::{hit.game_id}::{budget}::{mode}::{auto}::{rules.describe() if rules else ''}::{full_budget}"
+    if st.button("Reducera", type="secondary"):
+        try:
+            st.session_state[state_key] = build_reduction(
+                analysis["scored"], analysis["tips"], game_type=hit.game_type, budget=float(budget),
+                mode=mode, rules=rules, full_budget=full_budget,
+            )
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+    if state_key not in st.session_state:
+        return
+    red = st.session_state[state_key]
+    if not red or not red["n_rows"]:
+        st.warning("Inget reducerat system fick plats i budgeten med de villkoren.")
+        return
+    a, b, c = st.columns(3)
+    a.metric("Rader · kostnad", f"{red['n_rows']} · {red['cost_sek']:.0f} kr", f"från {red['n_full']} rader", delta_color="off")
+    b.metric("Chans alla rätt", pct(red["p_all_correct"], 2), f"vanligt system: {pct(red['plain_p_all_correct'], 2)}", delta_color="off")
+    c.metric("Kuponger i filen", red["n_coupons"])
+    st.caption(f"Villkor: {red['rules']}")
+    if red.get("over_budget"):
+        st.warning("Kostar mer än budgeten.")
+    if not red.get("better_than_plain"):
+        st.info("Reduceringen ger inte högre chans än ett vanligt system för samma pengar här.")
+    reserves = {leg["leg"]: leg["reserves"] for leg in analysis["tips"]["system"]["legs"]}
+    try:
+        xml = atg_export.to_atg_xml(
+            [atg_export.Coupon(cp, reserves) for cp in red["coupons"]],
+            game_type=hit.game_type, date=hit.date, trackcode=analysis["trackcode"],
+        )
+        st.download_button(
+            "⬇ Reducerad ATG-fil (XML)", xml, type="primary",
+            on_click="ignore", file_name=atg_export.atg_filename(xml, hit.game_type, hit.date, prefix="trav-mvp-reducerat"),
+            mime="application/xml",
+        )
+    except atg_export.ExportError as exc:
+        st.caption(f"Ingen ATG-fil: {exc}")
+
+
+def render_single_race_section(hit, analysis: dict) -> None:
+    st.subheader("Enskilt lopp")
+    st.caption("Vinnare, Plats, Tvilling, Komb, Trio och Top 7 för en avdelning i omgången.")
+    scored = analysis["scored"]
+    legs = sorted(int(x) for x in scored["leg"].unique())
+    c1, c2, c3, c4 = st.columns(4)
+    leg = c1.selectbox("Avdelning", legs, format_func=lambda n: f"Avd {n}")
+    bet = c2.selectbox("Spelform", sr.SINGLE_RACE_TYPES, format_func=lambda b: b.title() if b != "TOP7" else "Top 7")
+    race_budget = c3.number_input("Budget (kr)", min_value=2, max_value=10000, value=60, step=10, key="race_budget")
+    stakes = sr.ALLOWED_STAKES.get(bet, (sr.DEFAULT_STAKE[bet],))
+    stake = c4.selectbox("Insats per kombination", stakes, index=0)
+    group = scored[scored["leg"] == leg]
+    try:
+        tips = sr.race_tips(sr.runners_from_scored(group), bet, budget=float(race_budget), stake=float(stake))
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    st.code("\n".join(sr.render(tips, f"avd {leg}")), language=None)
+    if bet in ("KOMB", "TRIO", "TVILLING"):
+        race_id = str(group["race_id"].iloc[0])
+        raceno = int(race_id.split("_")[-1]) if race_id.split("_")[-1].isdigit() else None
+        track = group["track_id"].iloc[0] if "track_id" in group else None
+        try:
+            xml = sr.to_atg_xml(tips, date=hit.date, trackcode=int(track), raceno=int(raceno))
+            st.download_button(
+                f"⬇ ATG-fil för {bet.title()}", xml,
+                on_click="ignore", file_name=atg_export.atg_filename(xml, bet, f"{hit.date}_lopp{raceno}"), mime="application/xml",
+            )
+        except (TypeError, ValueError) as exc:
+            st.caption(f"Ingen ATG-fil: {exc}")
 
 
 # ---------------------------------------------------------------------------

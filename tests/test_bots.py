@@ -26,6 +26,11 @@ class TelegramTest(unittest.TestCase):
         self.assertIsNotNone(telegram_bot.parse_tips_args(["banan"])[3])
         self.assertIsNotNone(telegram_bot.parse_tips_args(["1"])[3])
 
+    def test_parse_race_args(self):
+        self.assertEqual(telegram_bot.parse_race_args(["5", "trio", "60"]), (5, "TRIO", 60.0, None))
+        self.assertEqual(telegram_bot.parse_race_args(["komb", "3"])[:2], (3, "KOMB"))
+        self.assertIsNotNone(telegram_bot.parse_race_args(["trio"])[3])
+
     def test_unknown_chat_gets_no_tips(self):
         with (
             patch.dict("os.environ", {"TELEGRAM_ALLOWED_CHAT_IDS": "1"}, clear=False),

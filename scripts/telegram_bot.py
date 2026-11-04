@@ -38,6 +38,7 @@ POLL_TIMEOUT_S = 50
 HELP = (
     "Trav MVP\n"
     "/tips [spel] [budget] [prob|value] – t.ex. /tips V85 150\n"
+    "/lopp <nr> [vinnare|plats|tvilling|komb|trio|top7] [budget] – t.ex. /lopp 5 trio 60\n"
     "/id – visa chattens id\n"
     "Spel: " + ", ".join(GAME_TYPES) + "\n"
     "Personlig analys, inte speltips. Inga spel läggs automatiskt."
@@ -70,6 +71,45 @@ def parse_tips_args(args: list[str]) -> tuple[str | None, float | None, str, str
             if not (5 <= budget <= 20000):
                 return None, None, mode, "Budget ska vara 5–20000 kr."
     return game_type, budget, mode, None
+
+
+def parse_race_args(args: list[str]) -> tuple[int | None, str, float | None, str | None]:
+    """'/lopp 5 trio 60' → (5, 'TRIO', 60.0, None). Spelform 'alla' om den saknas."""
+    import single_race
+
+    race, bet, budget = None, "alla", None
+    for arg in args:
+        if single_race.normalize_bet_type(arg):
+            bet = single_race.normalize_bet_type(arg)
+        elif arg.isdigit() and race is None and 1 <= int(arg) <= 15:
+            race = int(arg)
+        else:
+            try:
+                budget = float(arg.replace(",", ".").rstrip("kr"))
+            except ValueError:
+                return None, bet, None, f"Förstår inte '{arg}'."
+    if race is None:
+        return None, bet, budget, "Ange loppnummer, t.ex. /lopp 5 trio."
+    return race, bet, budget, None
+
+
+def run_race(race: int, bet: str, budget: float | None) -> tuple[list[str], Path | None]:
+    import predict_race
+    import single_race
+
+    latest = LIVE_DIR / "race_latest.json"
+    latest.unlink(missing_ok=True)
+    argv = ["--race", str(race), "--bet", bet] + (["--budget", str(budget)] if budget else [])
+    code = predict_race.main(argv)
+    if code != 0 or not latest.exists():
+        return [f"Ingen analys för lopp {race} (kod {code})."], None
+    data = json.loads(latest.read_text(encoding="utf-8"))
+    lines = [f"{data['track_name']} lopp {data['race_number']} {data['date']}"]
+    for tips in data["tips"].values():
+        if not tips.get("error"):
+            lines.extend(single_race.render(tips))
+    files = list((data.get("files") or {}).values())
+    return lines, (Path(files[0]) if files else None)
 
 
 def allowed_chats() -> set[str]:
@@ -117,6 +157,21 @@ def handle(token: str, chat_id: str, text: str) -> None:
         return  # tyst för okända chattar
     if command in ("start", "hjalp", "help"):
         notifier.send_telegram(HELP, token=token, chat_id=chat_id)
+    elif command == "lopp":
+        race, bet, budget, error = parse_race_args(args)
+        if error:
+            notifier.send_telegram(error, token=token, chat_id=chat_id)
+            return
+        notifier.send_telegram("Analyserar loppet…", token=token, chat_id=chat_id)
+        try:
+            lines, xml = run_race(race, bet, budget)
+        except Exception as exc:
+            traceback.print_exc()
+            notifier.send_telegram(f"Fel: {exc}", token=token, chat_id=chat_id)
+            return
+        notifier.send_telegram("\n".join(lines), token=token, chat_id=chat_id)
+        if xml and xml.exists():
+            notifier.send_telegram_document(xml, caption="ATG-fil", token=token, chat_id=chat_id)
     elif command == "tips":
         game_type, budget, mode, error = parse_tips_args(args)
         if error:

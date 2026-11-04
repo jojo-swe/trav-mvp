@@ -90,6 +90,42 @@ Systemet byggs girigt: varje steg lägger till den häst som höjer chansen för
 
 Radpris (ATG, nov 2026): V75 0,60 kr (från 28 nov), V85 0,50, V86 0,25, V64/V65/GS75/V5 1, V4 2, V3 10, DD/LD minst 5 kr.
 
+## Reducerade system
+
+Som i Travcash nybörjarguide till reducerat V75: bygg ett större system och behåll bara raderna som uppfyller villkor. Villkoren är samma som i ATG:s reduceringsverktyg.
+
+| Villkor | Flagga | Betydelse |
+|--|--|--|
+| ABC | `--abc "A>=5,C<=1"` | A = avdelningens etta och hästar nära den, B = rimliga (≥ 10 %), C = chansbud |
+| Utgångshästar | `--min-base 5` / `--max-base` | utgång = modellens etta i varje avdelning |
+| Poäng | `--points 250-400` | poäng = chans i procent, radens summa i intervallet |
+| Utdelning | `--payout 5000-200000` | streckindex 1/∏streck, låga värden = favoritrader |
+
+```bash
+python scripts/predict_live.py --budget 100 --reduce                     # villkor väljs automatiskt inom budget
+python scripts/predict_live.py --budget 100 --abc "A>=5,C<=1" --full-budget 300
+```
+
+Raderna komprimeras exakt till så få kuponger som möjligt och skrivs till `trav-mvp-reducerat_<spel>_<datum>_<crc>.xml`. Rapporten jämför alltid med ett vanligt system för samma pengar. På V85 2025-10-25 gav automatisk reducering (A≥6 ur 960 rader) 186 rader för 93 kr och 3,26 % chans för alla rätt, mot 2,77 % för ett vanligt system för 90 kr. Reducerade kuponger kan bara lämnas in som fil, inte via tillägget.
+
+## Alla spelformer
+
+| Spelform | Avdelningar | Kommando | ATG-fil |
+|--|--|--|--|
+| V75, V85, V86, GS75 | 7–8 | `predict_live.py --game-type V86` | ja |
+| V64, V65, V5, V4, V3 | 3–6 | `predict_live.py --game-type V64` | ja |
+| Dagens/Lunch Dubbel | 2 | `predict_live.py --game-type DD` | ja |
+| Vinnare | 1 lopp | `predict_race.py --race 5 --bet vinnare` | nej, lämna på sidan |
+| Plats | 1 lopp | `predict_race.py --race 5 --bet plats` | nej |
+| Tvilling | 1 lopp | `predict_race.py --race 5 --bet tvilling` | ja |
+| Komb | 1 lopp | `predict_race.py --race 5 --bet komb` | ja |
+| Trio | 1 lopp | `predict_race.py --race 5 --bet trio` | ja |
+| Top 7 | 1 lopp | `predict_race.py --race 5 --bet top7` | nej |
+
+`predict_race.py` utan `--bet` ger alla sex. Utan `--race` väljs nästa lopp på dagens V-bana. `--track Solvalla`, `--race-id 2026-11-07_9_5` och `--game-file … --race 3` fungerar också, och `predict_live.py --game-type trio --race 5` skickar vidare.
+
+Placeringschanser räknas från vinstchanserna med Harville med rabatt (Lo, Bacon-Shone & Busche): tvåan väljs med vikt p^0,81 och trean med p^0,65, så favoriter inte överskattas på andra- och tredjeplats. Plats betalar topp 3 vid minst 7 startande, annars topp 2. Tvilling/Komb/Trio byggs girigt inom budget med ATG:s tillåtna insatser (Trio från 2 kr, Komb/Tvilling från 5 kr per kombination).
+
 ## Till ATG: fil, text eller tillägg
 
 **Fil (rekommenderas).** ATG tar emot XML under atg.se/spel/reducerat → *lämna fil* (inloggad). Filen följer [ATG File Betting XSD](https://static-content.prod.c1.atg.cloud/filebet-schema/latest/atg_filebetting.xsd), med reserver och bankod, och filnamnet slutar med en CRC16-kontrollsumma. ATG har ingen import av vanlig text för egna rader (det är Svenska Spel). Ladda upp, kontrollera och betala själv.
@@ -115,7 +151,7 @@ export SLACK_WEBHOOK_URL=...
 python scripts/notify.py --test                       # provmeddelande
 python scripts/predict_live.py --notify telegram,slack # rapport + ATG-fil i Telegram
 
-# Telegram-bot: /tips V85 150 value
+# Telegram-bot: /tips V85 150 value  och  /lopp 5 trio 60
 export TELEGRAM_ALLOWED_CHAT_IDS=<ditt chatt-id>       # /id i boten visar det
 python scripts/telegram_bot.py
 
@@ -144,7 +180,7 @@ ATG:s API kan blockera molnleverantörers IP-adresser. Fungerar inte Actions, k�
 | **V75** | 7 vinnare | 7 / 6 / 5 rätt | Tillbaka som lördagsspel från **28 nov 2026** (radpris 60 öre). Källa: [omatg.se](https://omatg.se/nyheter/v75-tillbaka-pa-lordagarna-premiar-28-november/) |
 | **V85** | 8 vinnare | 8 / 7 / 6 / 5 rätt | Premiär 25 okt 2025; **pausas** när V75 återkommer. Källa: samma + [ATG kundservice](https://atg-extern.kb.kundo.se/guide/vilka-spelformer-finns-och-hur-hogt-ar-radpriset) |
 
-MVP:t modellerar **per-lopp vinstsannolikhet**. V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD och LD är samma radbygge med olika antal avdelningar. Trio, Tvilling, Komb, Plats och Top7 är inte med: de kräver plats- eller ordningssannolikhet, inte bara vinnare per avdelning. Galopp tippas inte.
+MVP:t modellerar **per-lopp vinstsannolikhet**. V-spelen och dubbeln är samma radbygge med olika antal avdelningar. Plats, Tvilling, Komb, Trio och Top 7 räknas från vinstchanserna (se *Alla spelformer*). Galopp tippas inte.
 
 | Spel | Avdelningar | Poolnyckel | Anrop |
 |------|-------------|------------|--------|
@@ -244,6 +280,9 @@ I vårt CSV mappas “robot-/startliste-automation” till fält som redan finns
 scripts/fetch_atg_sample.py   ATG racinginfo: historik (--expand/--update) och parser
 scripts/mvp_core.py           features, grundmodell, Benter-blandning, utvärdering, cache
 scripts/tips.py               spikar, value, system inom budget
+scripts/reduction.py          reducerade system (ABC, utgång, poäng, utdelning)
+scripts/single_race.py        Vinnare, Plats, Tvilling, Komb, Trio, Top 7
+scripts/predict_race.py       tips för ett enskilt lopp
 scripts/atg_export.py         ATG-XML, text, JSON till tillägget
 scripts/predict_live.py       nästa omgång → rapport, filer, notiser
 scripts/notify.py             Telegram och Slack

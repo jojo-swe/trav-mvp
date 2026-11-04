@@ -13,6 +13,10 @@
 - Varning när historiken är äldre än 7 dagar. `fetch_atg_sample.py --update` hämtar bara saknade dagar och skriver aldrig över befintliga rader.
 - Odds och streck loggas per körning i `data/odds_snapshots.jsonl`.
 
+### Reducering och spelformer
+- Reducerade system med ABC-, utgångs-, poäng- och streckvillkor (`--reduce`, `--abc`, `--min-base`, `--points`, `--payout`, `--full-budget`). Automatisk sökning inom budget, jämförelse med vanligt system för samma pengar, exakt kupongkomprimering och ATG-fil med flera kuponger.
+- Vinnare, Plats, Tvilling, Komb, Trio och Top 7 för enskilda lopp (`predict_race.py`, `/lopp` i Telegram, `lopp` i Slack, sektion i GUI:t). ATG-fil för Tvilling, Komb och Trio. Platsodds läses från poolen.
+
 ### Export, notiser och gränssnitt
 - ATG-fil (XML) för Filinlämning enligt ATG:s senaste schema, med reserver, bankod och CRC16 i filnamnet. Text att klistra in och JSON till tillägget.
 - Webbläsartillägg (Manifest V3) som visar checklista och markerar hästar på atg.se, kontrollerar loppets id och aldrig lämnar in.

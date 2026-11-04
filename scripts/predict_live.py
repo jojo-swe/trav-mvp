@@ -1106,7 +1106,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--game-type",
         default=None,
-        help="V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD eller LD. Utan argument: V75, sedan V85.",
+        help=(
+            "V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD, LD, eller ett enskilt lopp: "
+            "VINNARE, PLATS, TVILLING, KOMB, TRIO, TOP7 (med --race N). Utan argument: V75, sedan V85."
+        ),
     )
     parser.add_argument("--game-file", type=Path, default=None, help="Offline: sparad games/{id}-JSON.")
     parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help="Systembudget i kr (standard 100).")
@@ -1138,7 +1141,23 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Skicka sammanfattningen: telegram, slack eller telegram,slack.",
     )
-    args = parser.parse_args(argv)
+    args, extra = parser.parse_known_args(argv)
+    # Spel på ett enskilt lopp (Vinnare, Plats, Tvilling, Komb, Trio, Top 7).
+    import single_race
+
+    if args.game_type and single_race.normalize_bet_type(args.game_type):
+        import predict_race
+
+        forwarded = ["--bet", args.game_type, "--budget", str(args.budget)] + extra
+        if args.game_file:
+            forwarded += ["--game-file", str(args.game_file)]
+        if args.date:
+            forwarded += ["--date", args.date]
+        if args.notify:
+            forwarded += ["--notify", args.notify]
+        return predict_race.main(forwarded)
+    if extra:
+        parser.error(f"okända argument: {' '.join(extra)}")
     if args.days < 1:
         print("days måste vara minst 1", file=sys.stderr)
         return 2
