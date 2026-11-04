@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="sv"><head><meta charset="utf-8"><title>Mock kupong</title></head>
+<body>
+<main>
+  <section data-test-id="coupon-race-1"><h3>Avd 1</h3>
+    <div class="row"><button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button></div></section>
+  <section data-test-id="coupon-race-2"><h3>Avd 2</h3>
+    <div class="row"><button>1</button><button>2</button><button>3</button><button>4</button><button>5</button><button>6</button></div></section>
+  <section><h3>Avd 3</h3>
+    <div class="row"><button>1</button><button>2</button><button class="selected">3</button><button>4</button><button>5</button><button>6</button></div></section>
+  <button id="submit">Lämna in</button>
+</main>
+<script>
+  document.querySelectorAll("section button").forEach(b => b.addEventListener("click", () => b.classList.toggle("selected")));
+  document.getElementById("submit").addEventListener("click", () => { window.SUBMITTED = true; });
+</script>
+</body></html>

@@ -27,12 +27,16 @@ RECENCY_HALF_LIFE_DAYS = 180.0
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "atg_starters.csv"
 
+# Grundmodellen ser bara fakta om häst, kusk, tränare och lopp. Aktuella odds
+# och poolandelar kommer in först i Benter-blandningen nedan, så modellen
+# inte lär sig kopiera marknaden.
+#
+# market_share_pool ingår inte längre. I den incheckade historiken är den en
+# kopia av vinnaroddsen, men live är den V-spelets streckprocent. Samma
+# kolumnnamn betydde alltså olika saker vid träning och vid tips.
 FEATURES = [
     "trainer_change",
     "distance_form",
-    "market_implied_prob",
-    "market_share_pool",
-    "market_share_missing",
     "post_position",
     "post_position_share",
     "field_size",
@@ -41,6 +45,10 @@ FEATURES = [
     "life_place_pct",
     "life_starts",
     "recent_form",
+    "recent_win_rate",
+    "recent_unplaced_rate",
+    "days_since_last",
+    "starts_last_90d",
     "avg_odds_last5",
     "trainer_win_pct_ytd",
     "driver_win_pct_ytd",
@@ -49,19 +57,20 @@ FEATURES = [
     "sulky_changed",
     "driver_change",
     "track_condition_code",
+    "auto_start",
     "sex_mare",
     "sex_stallion",
     "sex_gelding",
 ]
 
-# Aktuella loppodds och poolandel. Historiska snittodds (avg_odds_last5) ingår
-# fortfarande i varianten utan aktuella odds.
-CURRENT_ODDS_FEATURES = (
-    "market_implied_prob",
-    "market_share_pool",
-    "market_share_missing",
-)
-NO_CURRENT_ODDS_FEATURES = [name for name in FEATURES if name not in CURRENT_ODDS_FEATURES]
+# Bakåtkompatibla namn. Grundmodellen har inga aktuella odds alls.
+CURRENT_ODDS_FEATURES = ("market_implied_prob", "market_share_pool", "market_share_missing")
+NO_CURRENT_ODDS_FEATURES = list(FEATURES)
+
+# Andel startande i ett lopp som måste ha vinnarodds för att oddsen ska
+# användas som marknad. Annars används V-spelets poolandel, och saknas
+# den också används bara grundmodellen.
+MARKET_COVERAGE_MIN = 0.8
 
 # Fast = hårt underlag, Heavy/Soft = tungt. Siffran är en grov ordinal skala
 # (lägre = snabbare bana) så trädmodellen får ett meningsfullt numeriskt
@@ -76,6 +85,8 @@ TRACK_CONDITION_CODE = {
     "light": 1,
     "yielding": 2,
     "soft": 2,
+    "dead": 2,
+    "winter": 2,
     "heavy": 3,
     "muddy": 3,
     "slow": 3,
@@ -112,36 +123,39 @@ def _coerce_bool(series: pd.Series) -> pd.Series:
     return series.map(_one)
 
 
-@dataclass
-class MvpResult:
-    df: pd.DataFrame
-    df_te: pd.DataFrame
-    proba: np.ndarray
-    yte: pd.Series
-    cut_date: Any
-    n_train: int
-    n_test: int
-    metrics: dict[str, Any] = field(default_factory=dict)
-    feature_importance: pd.DataFrame = field(default_factory=pd.DataFrame)
-    race_picks: pd.DataFrame = field(default_factory=pd.DataFrame)
-    calibration_curve: list[dict[str, Any]] = field(default_factory=list)
-    calibrator: IsotonicRegression | None = None
-    fitted: "FittedMvp | None" = None
-    fitted_no_odds: "FittedMvp | None" = None
 
 
-def load_starters(path: Path | None = None) -> pd.DataFrame:
+# ---------------------------------------------------------------------------
+# Datainläsning och features
+# ---------------------------------------------------------------------------
+
+
+def load_starters(path: Path | None = None, refresh_history: bool = True) -> pd.DataFrame:
+    """Läs tränings-CSV:n och räkna om historikfeatures med dagens kod.
+
+    CSV:n byggdes med en äldre apply_history som hoppade över oplacerade
+    starter. Omräkningen gör att träning och live använder exakt samma
+    formberäkning, oavsett när CSV:n skrevs.
+    """
     data_path = Path(path) if path else DATA
-    df = pd.read_csv(data_path, parse_dates=["date"])
+    df = pd.read_csv(data_path, low_memory=False)
+    if refresh_history and {"horse_id", "race_id", "date"} <= set(df.columns):
+        from fetch_atg_sample import apply_history  # samma kod som live
+
+        rows = df.to_dict("records")
+        apply_history(rows)
+        df = pd.DataFrame(rows)
+    df["date"] = pd.to_datetime(df["date"])
     return df.sort_values(["date", "race_id", "start_number"]).reset_index(drop=True)
 
 
 def new_classifier() -> HistGradientBoostingClassifier:
     return HistGradientBoostingClassifier(
         max_depth=4,
-        learning_rate=0.08,
-        max_iter=200,
-        l2_regularization=0.1,
+        learning_rate=0.06,
+        max_iter=250,
+        l2_regularization=0.5,
+        min_samples_leaf=60,
         random_state=42,
     )
 
@@ -172,6 +186,14 @@ def _derive_engineered_columns(work: pd.DataFrame) -> pd.DataFrame:
     else:
         work["track_condition_code"] = np.nan
 
+    if "start_method" in work.columns:
+        method = work["start_method"].astype(str).str.strip().str.lower()
+        work["auto_start"] = np.where(
+            method == "auto", 1.0, np.where(method == "volte", 0.0, np.nan)
+        )
+    else:
+        work["auto_start"] = np.nan
+
     if "horse_sex" in work.columns:
         sex = work["horse_sex"].astype(str).str.strip().str.lower()
         work["sex_mare"] = (sex == "mare").astype(float)
@@ -195,23 +217,22 @@ def feature_matrix(
     for c in FEATURES:
         if c not in work.columns:
             work[c] = np.nan
-        if c not in ("shoe_changed", "sulky_changed", "sex_mare", "sex_stallion", "sex_gelding"):
-            work[c] = pd.to_numeric(work[c], errors="coerce")
+        work[c] = pd.to_numeric(work[c], errors="coerce")
     if medians is None:
         medians = work[FEATURES].median(numeric_only=True)
-    X = work[FEATURES].fillna(medians).fillna(0.0)
+    # HistGradientBoosting hanterar NaN själv. Medianer sparas bara för att
+    # live-rader utan kolumnen ska få samma värde som vid träning.
+    X = work[FEATURES].copy()
+    for c in FEATURES:
+        if X[c].isna().all() and c in medians.index:
+            X[c] = medians[c]
     return X, medians
 
 
 def recency_weights(
     dates: pd.Series, reference_date, half_life_days: float = RECENCY_HALF_LIFE_DAYS
 ) -> np.ndarray:
-    """Exponentiellt avtagande träningsvikt: nyare starter väger mer.
-
-    weight = 0.5 ** (days_before_reference / half_life_days), golvat vid en
-    liten positiv konstant så ingen rad får vikt exakt 0 (HistGradientBoosting
-    kräver vikt > 0 om sample_weight ges).
-    """
+    """Exponentiellt avtagande träningsvikt: nyare starter väger mer."""
     ref = pd.Timestamp(reference_date)
     days_before = (ref - pd.to_datetime(dates)).dt.days.clip(lower=0).astype(float)
     weights = 0.5 ** (days_before / max(half_life_days, 1e-6))
@@ -221,13 +242,7 @@ def recency_weights(
 def calibration_curve_ece(
     proba: np.ndarray, y: pd.Series, n_bins: int = 10
 ) -> tuple[list[dict[str, Any]], float]:
-    """Binned reliability-kurva + Expected Calibration Error.
-
-    Jämför förutsagd sannolikhet mot faktisk utfallsfrekvens inom bins av
-    predikterad sannolikhet (kvantilbins, så varje bin har ungefär lika
-    många observationer även med den kraftigt sneda vinst-basraten i trav).
-    ECE = sum över bins av (andel av N i binnen) * |mean_pred - mean_actual|.
-    """
+    """Binned reliability-kurva + Expected Calibration Error (kvantilbins)."""
     frame = pd.DataFrame({"p": np.asarray(proba, dtype=float), "y": pd.Series(y).astype(int).to_numpy()})
     if frame.empty:
         return [], 0.0
@@ -265,43 +280,349 @@ def time_split(df: pd.DataFrame) -> tuple[pd.Series, pd.Series, Any]:
     return train_mask, test_mask, cut_date
 
 
+# ---------------------------------------------------------------------------
+# Marknad och Benter-blandning
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Blend:
+    """Villkorad logit per lopp (Benter 1994).
+
+    Med marknad:  p_i ∝ exp(a·logit(grund_i) + b·log(marknad_i))
+    Utan marknad: p_i ∝ exp(c·logit(grund_i))
+
+    Sannolikheterna summerar alltid till 1 inom loppet. a, b och c skattas
+    på lopp modellen inte tränats på.
+    """
+
+    a: float = 0.2
+    b: float = 0.85
+    c: float = 1.0
+
+    def as_dict(self) -> dict[str, float]:
+        return {"a": float(self.a), "b": float(self.b), "c": float(self.c)}
+
+
+def _logit(p) -> np.ndarray:
+    arr = np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
+    return np.log(arr / (1 - arr))
+
+
+def _race_codes(race_ids) -> tuple[np.ndarray, int]:
+    codes, uniques = pd.factorize(pd.Series(race_ids).astype(str), sort=False)
+    return codes.astype(int), len(uniques)
+
+
+def softmax_by_race(z, codes: np.ndarray, n_groups: int) -> np.ndarray:
+    z = np.asarray(z, dtype=float)
+    zmax = np.full(n_groups, -np.inf)
+    np.maximum.at(zmax, codes, z)
+    e = np.exp(z - zmax[codes])
+    total = np.zeros(n_groups)
+    np.add.at(total, codes, e)
+    return e / total[codes]
+
+
+def market_probabilities(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Normaliserad marknadssannolikhet per start och dess källa.
+
+    Källa per lopp: "odds" om minst MARKET_COVERAGE_MIN av startarna har
+    vinnarodds, annars "pool" (V-spelets poolandel) om den täcker loppet,
+    annars "none". Saknade värden i ett täckt lopp får halva loppets lägsta
+    värde innan normalisering.
+    """
+    n = len(df)
+    market = np.full(n, np.nan)
+    source = np.array(["none"] * n, dtype=object)
+    if n == 0:
+        return market, source
+    odds = pd.to_numeric(df.get("market_implied_prob", pd.Series(np.nan, index=df.index)), errors="coerce")
+    pool = pd.to_numeric(df.get("market_share_pool", pd.Series(np.nan, index=df.index)), errors="coerce")
+    race = df["race_id"].astype(str).to_numpy()
+    positions = pd.Series(np.arange(n)).groupby(race).indices
+    for _, idx in positions.items():
+        idx = np.asarray(idx)
+        for name, values in (("odds", odds.to_numpy()), ("pool", pool.to_numpy())):
+            vals = values[idx].astype(float)
+            ok = np.isfinite(vals) & (vals > 0)
+            if ok.mean() >= MARKET_COVERAGE_MIN and vals[ok].sum() > 0:
+                filled = np.where(ok, vals, vals[ok].min() * 0.5)
+                market[idx] = filled / filled.sum()
+                source[idx] = name
+                break
+    return market, source
+
+
+def blend_probabilities(raw, market, codes: np.ndarray, n_groups: int, blend: Blend) -> np.ndarray:
+    raw_logit = _logit(raw)
+    market = np.asarray(market, dtype=float)
+    has_market = np.isfinite(market) & (market > 0)
+    z = np.where(
+        has_market,
+        blend.a * raw_logit + blend.b * np.log(np.where(has_market, market, 1.0)),
+        blend.c * raw_logit,
+    )
+    return softmax_by_race(z, codes, n_groups)
+
+
+def _race_nll(p: np.ndarray, won: np.ndarray, codes: np.ndarray) -> float:
+    """Medel av -log p(vinnaren) per lopp med minst en vinnare."""
+    winners = won == 1
+    if not winners.any():
+        return float("nan")
+    n_races = len(np.unique(codes[winners]))
+    return float(-np.log(np.clip(p[winners], 1e-9, 1.0)).sum() / n_races)
+
+
+def fit_blend(raw, market, race_ids, won) -> Blend:
+    """Skatta a, b (lopp med marknad) och c (grundmodellen ensam)."""
+    from scipy.optimize import minimize
+
+    raw = np.asarray(raw, dtype=float)
+    market = np.asarray(market, dtype=float)
+    won = np.asarray(won, dtype=int)
+    codes, n_groups = _race_codes(race_ids)
+    blend = Blend()
+
+    def nll_ab(theta):
+        trial = Blend(a=theta[0], b=theta[1], c=blend.c)
+        return _race_nll(blend_probabilities(raw, market, codes, n_groups, trial), won, codes)
+
+    def nll_c(theta):
+        trial = Blend(a=0.0, b=0.0, c=theta[0])
+        p = blend_probabilities(raw, np.full(len(raw), np.nan), codes, n_groups, trial)
+        return _race_nll(p, won, codes)
+
+    has_market = np.isfinite(market) & (market > 0)
+    if has_market.any() and won.sum() > 10:
+        res = minimize(nll_ab, [0.3, 0.8], method="Nelder-Mead", options={"xatol": 1e-4, "fatol": 1e-6})
+        if res.success or np.isfinite(res.fun):
+            blend.a, blend.b = float(res.x[0]), float(res.x[1])
+    if won.sum() > 10:
+        res = minimize(nll_c, [1.0], method="Nelder-Mead", options={"xatol": 1e-4, "fatol": 1e-6})
+        if np.isfinite(res.fun):
+            blend.c = float(res.x[0])
+    return blend
+
+
+def evaluate_races(p, won, race_ids) -> dict[str, float]:
+    codes, _ = _race_codes(race_ids)
+    p = np.asarray(p, dtype=float)
+    won = np.asarray(won, dtype=int)
+    frame = pd.DataFrame({"c": codes, "p": p, "w": won})
+    top = frame.loc[frame.groupby("c")["p"].idxmax()]
+    return {
+        "race_logloss": _race_nll(p, won, codes),
+        "top1": float(top["w"].mean()) if len(top) else float("nan"),
+        "top1_count": int(top["w"].sum()),
+        "n_races": int(len(top)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Modellobjekt, träning och utvärdering
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FittedMvp:
+    """Grundmodell + blandningsparametrar. Samma objekt scorar live."""
+
+    clf: HistGradientBoostingClassifier
+    medians: pd.Series
+    n_rows: int
+    calibrator: IsotonicRegression | None = None
+    columns: tuple[str, ...] = tuple(FEATURES)
+    blend: Blend = field(default_factory=Blend)
+    trained_through: str | None = None
+
+
+@dataclass
+class MvpResult:
+    df: pd.DataFrame
+    df_te: pd.DataFrame
+    proba: np.ndarray
+    yte: pd.Series
+    cut_date: Any
+    n_train: int
+    n_test: int
+    metrics: dict[str, Any] = field(default_factory=dict)
+    feature_importance: pd.DataFrame = field(default_factory=pd.DataFrame)
+    race_picks: pd.DataFrame = field(default_factory=pd.DataFrame)
+    calibration_curve: list[dict[str, Any]] = field(default_factory=list)
+    calibrator: IsotonicRegression | None = None
+    fitted: FittedMvp | None = None
+    fitted_no_odds: FittedMvp | None = None
+    backtest: dict[str, Any] = field(default_factory=dict)
+
+
+def apply_calibrator(calibrator: IsotonicRegression | None, raw) -> np.ndarray:
+    """Kalibrera råa sannolikheter utan att klippa dem till 1 (äldre väg)."""
+    raw_arr = np.asarray(raw, dtype=float)
+    if calibrator is None or raw_arr.size == 0:
+        return raw_arr.copy()
+    calibrated = np.asarray(calibrator.predict(raw_arr), dtype=float)
+    out = np.where(np.isnan(calibrated), raw_arr, calibrated)
+    saturated = out >= 1.0 - 1e-12
+    out = np.where(saturated & (raw_arr < 1.0), raw_arr, out)
+    return out
+
+
+def _fit_classifier(X: pd.DataFrame, y: pd.Series, dates: pd.Series, reference_date):
+    clf = new_classifier()
+    clf.fit(X[FEATURES], y.astype(int), sample_weight=recency_weights(dates, reference_date))
+    return clf
+
+
+def fit_full(df: pd.DataFrame, blend: Blend | None = None, calibrator=None) -> FittedMvp:
+    """Träna grundmodellen på alla rader med känt utfall. Används live."""
+    trainable = df.dropna(subset=["won"]).copy()
+    trainable["won"] = trainable["won"].astype(int)
+    X, medians = feature_matrix(trainable)
+    reference_date = trainable["date"].max()
+    clf = _fit_classifier(X, trainable["won"], trainable["date"], reference_date)
+    return FittedMvp(
+        clf=clf,
+        medians=medians,
+        n_rows=int(len(trainable)),
+        calibrator=calibrator,
+        blend=blend or Blend(),
+        trained_through=str(pd.Timestamp(reference_date).date()),
+    )
+
+
+def _bet_summary(frame: pd.DataFrame) -> dict[str, Any]:
+    n = int(len(frame))
+    if n == 0:
+        return {"n": 0, "hits": 0, "hit_rate": None, "mean_p": None, "mean_odds": None, "roi": None}
+    odds = pd.to_numeric(frame["final_odds"], errors="coerce").fillna(0.0)
+    won = frame["won"].astype(int)
+    return {
+        "n": n,
+        "hits": int(won.sum()),
+        "hit_rate": float(won.mean()),
+        "mean_p": float(frame["p"].mean()),
+        "mean_odds": float(odds.mean()),
+        "roi": float((won * odds).sum() / n - 1.0),
+    }
+
+
+def backtest_holdout(frame: pd.DataFrame) -> dict[str, Any]:
+    """Spikar och value-spel på osedda lopp (vinnare, 1 kr, stängningsodds).
+
+    frame: en rad per start med p (blandad sannolikhet), won, final_odds, race_id.
+    Stängningsodds är samma odds som blandningen ser, så utfallet är en
+    övre gräns för vad tidiga odds hade gett.
+    """
+    work = frame.copy()
+    order = work.sort_values(["race_id", "p"], ascending=[True, False])
+    top = order.groupby("race_id").head(1)
+    second = order.groupby("race_id").nth(1)[["race_id", "p"]].rename(columns={"p": "p2"})
+    top = top.merge(second, on="race_id", how="left")
+    spikes = []
+    for low, high in ((0.3, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 1.01)):
+        bucket = top[(top["p"] >= low) & (top["p"] < high)]
+        spikes.append({"bucket": f"{low:.0%}–{min(high, 1.0):.0%}", **_bet_summary(bucket)})
+    odds = pd.to_numeric(work["final_odds"], errors="coerce")
+    work["edge"] = work["p"] * odds
+    value = []
+    for threshold in (1.05, 1.15, 1.3):
+        value.append({"min_edge": threshold, **_bet_summary(work[work["edge"] >= threshold])})
+    low_odds = work[(odds <= 4.0) & (work["edge"] >= 1.05)]
+    return {
+        "spikes": spikes,
+        "value": value,
+        "low_odds_value": _bet_summary(low_odds),
+        "all_favourites": _bet_summary(top),
+    }
+
+
 def run_mvp(path: Path | None = None) -> MvpResult:
-    """Träna HistGradientBoosting med samma hyperparametrar som CLI-MVP:t."""
+    """Träna, utvärdera ärligt och bygg live-modellen.
+
+    1. Grundmodellen tränas på tiden före cut_date.
+    2. Holdouten delas i två tidshalvor. Blandningen skattas på första
+       halvan och alla mått räknas på andra halvan (helt osedd).
+    3. Live: blandningen skattas om på hela holdouten och grundmodellen
+       tränas om på all historik.
+    """
     data_path = Path(path) if path else DATA
     df = load_starters(data_path)
     y = df["won"].astype(int)
     train_mask, test_mask, cut_date = time_split(df)
-    df_te = df[test_mask].copy()
-    yte = y[test_mask]
+    X, _medians = feature_matrix(df)
+    clf = _fit_classifier(X.loc[train_mask], y.loc[train_mask], df.loc[train_mask, "date"], cut_date)
 
-    # Samma modellobjekt scorar live och bär kalibratorn. Den är tränad på
-    # tiden före cut_date; holdouten används bara till kalibrering och mått.
-    fitted, proba = _train_split_model(df, y, train_mask, test_mask, FEATURES, cut_date)
-    fitted_no_odds, proba_no_odds = _train_split_model(
-        df, y, train_mask, test_mask, NO_CURRENT_ODDS_FEATURES, cut_date
+    df_te = df[test_mask].copy()
+    raw_te = clf.predict_proba(X.loc[test_mask, FEATURES])[:, 1]
+    market_te, source_te = market_probabilities(df_te)
+    won_te = df_te["won"].astype(int).to_numpy()
+    race_te = df_te["race_id"].astype(str).to_numpy()
+
+    dates = df_te["date"]
+    mid = dates.sort_values().iloc[len(dates) // 2]
+    first = (dates < mid).to_numpy()
+    if first.sum() < 20 or (~first).sum() < 20:
+        first = np.arange(len(df_te)) < len(df_te) // 2
+    second = ~first
+
+    blend_eval = fit_blend(raw_te[first], market_te[first], race_te[first], won_te[first])
+    codes_b, n_b = _race_codes(race_te[second])
+    p_blend_b = blend_probabilities(raw_te[second], market_te[second], codes_b, n_b, blend_eval)
+    p_fund_b = blend_probabilities(
+        raw_te[second], np.full(second.sum(), np.nan), codes_b, n_b, blend_eval
     )
-    pred = (proba >= 0.5).astype(int)
-    calibrator = fitted.calibrator
-    calibration_curve, calibration_ece = calibration_curve_ece(proba, yte)
-    calibrated_proba = apply_calibrator(calibrator, proba)
+    mk_b = np.where(np.isfinite(market_te[second]), market_te[second], 0.0)
+    won_b = won_te[second]
+    eval_model = evaluate_races(p_blend_b, won_b, race_te[second])
+    eval_market = evaluate_races(mk_b, won_b, race_te[second])
+    eval_fund = evaluate_races(p_fund_b, won_b, race_te[second])
+
+    blend_live = fit_blend(raw_te, market_te, race_te, won_te)
+    codes_all, n_all = _race_codes(race_te)
+    p_te = blend_probabilities(raw_te, market_te, codes_all, n_all, blend_live)
+    p_fund_te = blend_probabilities(raw_te, np.full(len(raw_te), np.nan), codes_all, n_all, blend_live)
+    calibration_curve, calibration_ece = calibration_curve_ece(p_blend_b, won_b)
 
     metrics: dict[str, Any] = {
-        "log_loss": float(log_loss(yte, proba)),
-        "brier": float(brier_score_loss(yte, proba)),
-        "accuracy_0_5": float(accuracy_score(yte, pred)),
+        "model": "HistGradientBoosting (grund) + Benter-blandning med marknaden",
+        "log_loss": float(log_loss(won_b, np.clip(p_blend_b, 1e-6, 1 - 1e-6), labels=[0, 1])),
+        "brier": float(brier_score_loss(won_b, p_blend_b)),
+        "accuracy_0_5": float(accuracy_score(won_b, (p_blend_b >= 0.5).astype(int))),
         "calibration_ece": float(calibration_ece),
-        "calibrated_log_loss": float(log_loss(yte, np.clip(calibrated_proba, 1e-6, 1 - 1e-6))),
-        "calibrated_brier": float(brier_score_loss(yte, calibrated_proba)),
+        "race_logloss_model": eval_model["race_logloss"],
+        "race_logloss_market": eval_market["race_logloss"],
+        "race_logloss_fundamental": eval_fund["race_logloss"],
         "n_total": int(len(df)),
         "n_train": int(train_mask.sum()),
         "n_test": int(test_mask.sum()),
+        "n_eval": int(second.sum()),
         "cut_date": str(pd.Timestamp(cut_date).date()),
+        "eval_from": str(pd.Timestamp(mid).date()),
         "data_path": str(data_path),
+        "data_through": str(df["date"].max().date()),
+        "trained_at": pd.Timestamp.now(tz="Europe/Stockholm").isoformat(timespec="seconds"),
+        "blend": blend_live.as_dict(),
+        "blend_eval": blend_eval.as_dict(),
+        "market_source_share": {
+            str(k): float(v) for k, v in pd.Series(source_te).value_counts(normalize=True).items()
+        },
     }
+    # Äldre nycklar som rapport, GUI och drifthistorik läser.
+    metrics["calibrated_log_loss"] = metrics["log_loss"]
+    metrics["calibrated_brier"] = metrics["brier"]
     try:
-        metrics["roc_auc"] = float(roc_auc_score(yte, proba))
+        metrics["roc_auc"] = float(roc_auc_score(won_b, p_blend_b))
     except ValueError:
         metrics["roc_auc"] = None
+    metrics["n_races"] = eval_model["n_races"]
+    metrics["top1_model"] = eval_model["top1"]
+    metrics["top1_model_count"] = eval_model["top1_count"]
+    metrics["top1_market"] = eval_market["top1"]
+    metrics["top1_market_count"] = eval_market["top1_count"]
+    metrics["top1_no_odds"] = eval_fund["top1"]
+    metrics["top1_no_odds_count"] = eval_fund["top1_count"]
 
     if "prior_starts" in df.columns:
         prior = pd.to_numeric(df["prior_starts"], errors="coerce").fillna(0)
@@ -313,19 +634,21 @@ def run_mvp(path: Path | None = None) -> MvpResult:
         changed = pd.to_numeric(df["trainer_change"], errors="coerce").fillna(0)
         metrics["trainer_change_rate"] = float((changed == 1).mean())
 
-    proba_s = pd.Series(proba, index=df_te.index)
-    top1_ok = 0
-    m_ok = 0
-    n_races = 0
+    eval_frame = df_te.loc[second].copy()
+    eval_frame["p"] = p_blend_b
+    backtest = backtest_holdout(eval_frame)
+
+    df_te["model_p"] = p_te
+    df_te["model_p_raw"] = raw_te
+    df_te["model_p_no_odds"] = p_fund_te
+    df_te["market_p"] = market_te
+    df_te["value"] = df_te["model_p"] / pd.Series(market_te, index=df_te.index).replace(0, np.nan)
+    df_te["eval_half"] = second
+
     pick_rows = []
     for rid, g in df_te.groupby("race_id", sort=False):
-        idx = g.index
-        p = proba_s.loc[idx]
-        model_pick = p.idxmax()
-        market_pick = g["market_implied_prob"].astype(float).idxmax()
-        top1_ok += int(df.loc[model_pick, "won"] == 1)
-        m_ok += int(df.loc[market_pick, "won"] == 1)
-        n_races += 1
+        model_pick = g["model_p"].idxmax()
+        market_pick = g["market_p"].astype(float).idxmax()
         pick_rows.append(
             {
                 "race_id": rid,
@@ -334,169 +657,90 @@ def run_mvp(path: Path | None = None) -> MvpResult:
                 "game_type": g["game_type"].iloc[0] if "game_type" in g else "",
                 "distance": g["distance"].iloc[0],
                 "field_size": int(g["field_size"].iloc[0]),
-                "model_pick": df.loc[model_pick, "horse_name"],
-                "model_start": int(df.loc[model_pick, "start_number"]),
-                "model_p": float(p.loc[model_pick]),
-                "model_won": int(df.loc[model_pick, "won"] == 1),
-                "market_pick": df.loc[market_pick, "horse_name"],
-                "market_start": int(df.loc[market_pick, "start_number"]),
-                "market_p": float(g.loc[market_pick, "market_implied_prob"]),
-                "market_won": int(df.loc[market_pick, "won"] == 1),
+                "model_pick": df_te.loc[model_pick, "horse_name"],
+                "model_start": int(df_te.loc[model_pick, "start_number"]),
+                "model_p": float(g.loc[model_pick, "model_p"]),
+                "model_won": int(df_te.loc[model_pick, "won"] == 1),
+                "market_pick": df_te.loc[market_pick, "horse_name"],
+                "market_start": int(df_te.loc[market_pick, "start_number"]),
+                "market_p": float(g.loc[market_pick, "market_p"]),
+                "market_won": int(df_te.loc[market_pick, "won"] == 1),
+                "eval_half": bool(g["eval_half"].iloc[0]),
             }
         )
-
-    metrics["n_races"] = n_races
-    metrics["top1_model"] = top1_ok / n_races if n_races else None
-    metrics["top1_market"] = m_ok / n_races if n_races else None
-    metrics["top1_model_count"] = top1_ok
-    metrics["top1_market_count"] = m_ok
-    no_odds_s = pd.Series(proba_no_odds, index=df_te.index)
-    no_ok = 0
-    for _, g in df_te.groupby("race_id", sort=False):
-        no_pick = no_odds_s.loc[g.index].idxmax()
-        no_ok += int(df.loc[no_pick, "won"] == 1)
-    metrics["top1_no_odds"] = no_ok / n_races if n_races else None
-    metrics["top1_no_odds_count"] = no_ok
-
-    df_te = df_te.copy()
-    df_te["model_p"] = proba_s.loc[df_te.index].values
-    market = df_te["market_implied_prob"].astype(float).replace(0, np.nan)
-    df_te["value"] = df_te["model_p"] / market
-
-    fi = pd.DataFrame({"feature": FEATURES, "importance": np.nan})
-
     race_picks = pd.DataFrame(pick_rows)
     if not race_picks.empty:
         race_picks = race_picks.sort_values("date").reset_index(drop=True)
 
+    fitted = fit_full(df, blend=blend_live)
+    importance = _permutation_importance(clf, X.loc[test_mask], y.loc[test_mask])
+
     return MvpResult(
         df=df,
         df_te=df_te,
-        proba=proba,
-        yte=yte,
+        proba=p_te,
+        yte=y[test_mask],
         cut_date=cut_date,
         n_train=int(train_mask.sum()),
         n_test=int(test_mask.sum()),
         metrics=metrics,
-        feature_importance=fi,
+        feature_importance=importance,
         race_picks=race_picks,
         calibration_curve=calibration_curve,
-        calibrator=calibrator,
+        calibrator=None,
         fitted=fitted,
-        fitted_no_odds=fitted_no_odds,
+        fitted_no_odds=fitted,
+        backtest=backtest,
     )
 
 
-@dataclass
-class FittedMvp:
-    """Modell som både utvärderas och används för live-scoring.
-
-    Kalibratorn är tränad på samma clf:s holdout-prediktioner. columns är
-    feature-ordningen clf såg vid fit.
-    """
-
-    clf: HistGradientBoostingClassifier
-    medians: pd.Series
-    n_rows: int
-    calibrator: IsotonicRegression | None = None
-    columns: tuple[str, ...] = tuple(FEATURES)
-
-
-def apply_calibrator(calibrator: IsotonicRegression | None, raw) -> np.ndarray:
-    """Kalibrera råa sannolikheter utan att klippa dem till 1.
-
-    Isotonic med out_of_bounds='clip' satte allt över holdoutens högsta råvärde
-    till kalibratorns topp, som ofta är 1.0. Utanför spannet, och när
-    kalibratorn själv svarar 1.0 för ett lägre råvärde, behålls råvärdet.
-    """
-    raw_arr = np.asarray(raw, dtype=float)
-    if calibrator is None or raw_arr.size == 0:
-        return raw_arr.copy()
-    calibrated = np.asarray(calibrator.predict(raw_arr), dtype=float)
-    out = np.where(np.isnan(calibrated), raw_arr, calibrated)
-    saturated = out >= 1.0 - 1e-12
-    out = np.where(saturated & (raw_arr < 1.0), raw_arr, out)
-    return out
-
-
-def _train_split_model(
-    df: pd.DataFrame,
-    y: pd.Series,
-    train_mask: pd.Series,
-    test_mask: pd.Series,
-    columns: list[str],
-    cut_date,
-) -> tuple[FittedMvp, np.ndarray]:
-    """Träna en modell på tidsplitens träningsdel och kalibrera den på holdouten."""
-    X, medians = feature_matrix(df)
-    cols = list(columns)
-    weights = recency_weights(df.loc[train_mask, "date"], reference_date=cut_date)
-    clf = new_classifier()
-    clf.fit(X.loc[train_mask, cols], y.loc[train_mask].astype(int), sample_weight=weights)
-    raw_te = clf.predict_proba(X.loc[test_mask, cols])[:, 1]
-    y_te = y.loc[test_mask].astype(int).to_numpy()
-    calibrator = None
-    if len(raw_te) > 1 and len(np.unique(y_te)) > 1:
-        calibrator = IsotonicRegression(out_of_bounds="nan")
-        calibrator.fit(raw_te, y_te)
-    fitted = FittedMvp(
-        clf=clf,
-        medians=medians,
-        n_rows=int(train_mask.sum()),
-        calibrator=calibrator,
-        columns=tuple(cols),
-    )
-    return fitted, raw_te
-
-
-def fit_full(df: pd.DataFrame, calibrator: IsotonicRegression | None = None) -> FittedMvp:
-    """Träna på alla rader med känd vinst.
-
-    Live-scoring använder inte den här funktionen. predict_live tar
-    run_mvp().fitted, så kalibratorn och modellen är samma objekt.
-    En kalibrator från en annan modell ska inte skickas in.
-    """
-    trainable = df.dropna(subset=["won"]).copy()
-    trainable["won"] = trainable["won"].astype(int)
-    X, medians = feature_matrix(trainable)
-    reference_date = trainable["date"].max()
-    weights = recency_weights(trainable["date"], reference_date=reference_date)
-    clf = new_classifier()
-    clf.fit(X, trainable["won"].astype(int), sample_weight=weights)
-    return FittedMvp(clf=clf, medians=medians, n_rows=int(len(trainable)), calibrator=calibrator)
+def _permutation_importance(clf, X: pd.DataFrame, y: pd.Series, max_rows: int = 6000) -> pd.DataFrame:
+    """Hur mycket log-loss försämras när en feature blandas om (snabb variant)."""
+    rng = np.random.default_rng(42)
+    if len(X) > max_rows:
+        take = rng.choice(len(X), size=max_rows, replace=False)
+        X = X.iloc[take]
+        y = y.iloc[take]
+    base = log_loss(y, clf.predict_proba(X[FEATURES])[:, 1], labels=[0, 1])
+    rows = []
+    for col in FEATURES:
+        shuffled = X[FEATURES].copy()
+        shuffled[col] = rng.permutation(shuffled[col].to_numpy())
+        loss = log_loss(y, clf.predict_proba(shuffled)[:, 1], labels=[0, 1])
+        rows.append({"feature": col, "importance": float(loss - base)})
+    return pd.DataFrame(rows).sort_values("importance", ascending=False).reset_index(drop=True)
 
 
 def score_starters(fitted: FittedMvp, df: pd.DataFrame) -> pd.DataFrame:
-    """Lägg på model_p (kalibrerad), model_p_raw, market_p och value.
+    """Lägg på sannolikheter, marknad och value för en startlista.
 
-    model_p_raw är modellens direkta predict_proba. Om fitted.calibrator
-    finns (från run_mvp():s tidsplit-holdout, dvs. de senast avslutade
-    loppen) mappas model_p_raw genom den till model_p — det är själva
-    återkopplingslänken mellan "vad hände i de senaste loppen" och "hur
-    tolkar vi dagens sannolikheter". All nedströms-kod (rankning, system,
-    nyhetsjustering, beslutslager) läser model_p och får därmed kalibrerade
-    värden automatiskt, utan att behöva ändras.
-
-    market_p är normaliserad 1/vinnarodds. Saknas den används poolandelen.
+    model_p_raw       grundmodellens råa predict_proba
+    model_p_no_odds   grundmodellen normaliserad per lopp (utan marknad)
+    market_p          normaliserad marknad (odds, annars V-poolens andel)
+    market_source     "odds", "pool" eller "none" per lopp
+    model_p           Benter-blandningen, summerar till 1 per lopp
+    value             model_p / market_p
+    pool_share        V-spelets streckandel (betDistribution), om den finns
+    pool_value        model_p / pool_share. Över 1 = mindre spelad än chansen.
     """
-    out = df.copy()
+    out = df.copy().reset_index(drop=True)
     X, _medians = feature_matrix(out, fitted.medians)
-    cols = list(fitted.columns) if fitted.columns else list(FEATURES)
-    raw = fitted.clf.predict_proba(X[cols])[:, 1]
+    raw = fitted.clf.predict_proba(X[FEATURES])[:, 1]
+    codes, n_groups = _race_codes(out["race_id"])
+    market, source = market_probabilities(out)
     out["model_p_raw"] = raw
-    out["model_p"] = apply_calibrator(fitted.calibrator, raw)
-    if "market_implied_prob" in out.columns:
-        market = pd.to_numeric(out["market_implied_prob"], errors="coerce")
-    else:
-        market = pd.Series(np.nan, index=out.index)
+    out["model_p_no_odds_raw"] = raw
+    out["model_p_no_odds"] = blend_probabilities(raw, np.full(len(raw), np.nan), codes, n_groups, fitted.blend)
+    out["model_p"] = blend_probabilities(raw, market, codes, n_groups, fitted.blend)
+    out["market_p"] = market
+    out["market_source"] = source
+    out["value"] = out["model_p"] / pd.Series(market).replace(0, np.nan)
     if "market_share_pool" in out.columns:
         pool = pd.to_numeric(out["market_share_pool"], errors="coerce")
-        market = market.where(market.notna() & (market > 0), pool)
     else:
-        market = market.where(market > 0)
-    market = market.replace(0, np.nan)
-    out["market_p"] = market
-    out["value"] = out["model_p"] / market
+        pool = pd.Series(np.nan, index=out.index)
+    out["pool_share"] = pool
+    out["pool_value"] = out["model_p"] / pool.where(pool > 0)
     return out
 
 
@@ -509,10 +753,11 @@ def race_detail(result: MvpResult, race_id: str) -> pd.DataFrame:
             "horse_name",
             "driver_name",
             "trainer_name",
-            "trainer_change",
+            "recent_form",
             "distance_form",
-            "market_implied_prob",
-            "market_share_pool",
+            "days_since_last",
+            "market_p",
+            "model_p_no_odds",
             "model_p",
             "value",
             "place",
@@ -522,3 +767,48 @@ def race_detail(result: MvpResult, race_id: str) -> pd.DataFrame:
         if c in g.columns
     ]
     return g[cols].sort_values("model_p", ascending=False).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
+# Cache: samma CSV och samma modellversion ger samma modell
+# ---------------------------------------------------------------------------
+
+MODEL_VERSION = "2026-11-benter-1"
+CACHE_DIR = ROOT / "data" / "model_cache"
+
+
+def _cache_key(data_path: Path) -> str:
+    stat = data_path.stat()
+    return f"{MODEL_VERSION}-{data_path.name}-{stat.st_size}-{int(stat.st_mtime)}"
+
+
+def load_or_train(path: Path | None = None, use_cache: bool = True) -> MvpResult:
+    """run_mvp() med en pickle-cache under data/model_cache/ (gitignorerad).
+
+    Cachen gäller bara för exakt samma CSV (storlek + ändringstid) och
+    MODEL_VERSION. En ändrad CSV tränar om automatiskt.
+    """
+    import pickle
+
+    data_path = Path(path) if path else DATA
+    key = _cache_key(data_path)
+    cache_file = CACHE_DIR / f"{key}.pkl"
+    if use_cache and cache_file.exists():
+        try:
+            with cache_file.open("rb") as handle:
+                return pickle.load(handle)
+        except Exception:  # trasig eller inkompatibel cache: träna om
+            pass
+    result = run_mvp(data_path)
+    if use_cache:
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            for old in CACHE_DIR.glob("*.pkl"):
+                old.unlink(missing_ok=True)
+            tmp = cache_file.with_suffix(".tmp")
+            with tmp.open("wb") as handle:
+                pickle.dump(result, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            tmp.replace(cache_file)
+        except OSError:
+            pass
+    return result

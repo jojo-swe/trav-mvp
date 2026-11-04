@@ -311,12 +311,22 @@ def active_starts(race: dict, *, require_results: bool) -> list[dict]:
             continue
         result = start.get("result") or {}
         if require_results:
-            if result.get("place") is None:
+            # Galopp/diskning ger place=None men hästen startade och förlorade.
+            # Tidigare slängdes de, så modellen lärde sig aldrig galopprisken
+            # och fältstorlek/marknad räknades på för få hästar.
+            if result.get("place") is None and not _started_without_place(result):
                 continue
         elif start.get("out") is True:
             continue
         starts.append(start)
     return starts
+
+
+def _started_without_place(result: dict) -> bool:
+    if result.get("galloped") or result.get("disqualified"):
+        return True
+    km = result.get("kmTime")
+    return isinstance(km, dict) and bool(km.get("code")) and (result.get("finalOdds") or 0) > 0
 
 
 def bet_distribution_share(pools: dict, pool_key: str | None) -> tuple[float | None, int | None]:
@@ -379,7 +389,7 @@ def rows_from_game(
                 odds_list.append(odds / 100.0)
             else:
                 odds_list.append((start.get("result") or {}).get("finalOdds"))
-        inv = [1.0 / odds if odds and odds > 1 else None for odds in odds_list]
+        inv = [1.0 / odds if odds and odds >= 1 else None for odds in odds_list]
         inv_sum = sum(x for x in inv if x)
         race_date = race.get("date")
         try:
@@ -405,6 +415,9 @@ def rows_from_game(
             shoes = horse.get("shoes") or {}
             sulky = (horse.get("sulky") or {}).get("type") or {}
             place = result.get("place")
+            if require_results and place is None:
+                place = 0  # startade men galopperade/diskades
+            start_distance = start.get("distance")
             rows.append(
                 {
                     "date": race_date,
@@ -436,6 +449,12 @@ def rows_from_game(
                     "place": place,
                     "won": 1 if place == 1 else (0 if place is not None else None),
                     "final_odds": odds,
+                    "galloped": 1 if result.get("galloped") else (0 if result else None),
+                    "disqualified": 1 if result.get("disqualified") else (0 if result else None),
+                    "start_distance": start_distance,
+                    "handicap_m": (start_distance - dist)
+                    if isinstance(start_distance, (int, float)) and isinstance(dist, (int, float))
+                    else None,
                     "market_implied_prob": round(implied, 6) if implied else None,
                     "market_share_pool": None if market_share is None else round(market_share, 6),
                     "market_share_missing": 1 if market_share is None else 0,
@@ -529,9 +548,11 @@ def apply_history(rows: list[dict], extra_events: dict[str, list[tuple]] | None 
             row["distance_starts_prior"] = 0
             row["recent_form"] = None
             row["distance_form_source"] = "record" if row.get("distance_form") else "none"
+            _set_rest_features(row, [])
             continue
         prev = prior(row.get("horse_id"), row.get("date"), row.get("race_id"))
         row["prior_starts"] = len(prev)
+        _set_rest_features(row, prev)
         if prev:
             last_trainer = prev[-1][1]
             current = norm_id(row.get("trainer_id"))
@@ -543,20 +564,33 @@ def apply_history(rows: list[dict], extra_events: dict[str, list[tuple]] | None 
             row["driver_change"] = (
                 1 if last_driver and current_driver and last_driver != current_driver else 0
             )
+            # Placering 0 = oplacerad, galopp eller diskad. Den räknas som 0 i
+            # formen. Tidigare hoppades den över, så fyra galopper och en seger
+            # gav perfekt form.
             same = [item for item in prev if item[3] == row.get("distance_class")][-5:]
-            same_places = [item[4] for item in same if item[4]]
+            same_places = [item[4] for item in same if item[4] is not None]
             if same_places:
                 row["distance_form"] = round(
-                    sum(1.0 / place for place in same_places) / len(same_places), 4
+                    sum(_form_points(place) for place in same_places) / len(same_places), 4
                 )
                 row["distance_starts_prior"] = len(same_places)
                 row["distance_form_source"] = "starts"
             else:
                 row["distance_starts_prior"] = 0
                 row["distance_form_source"] = "record" if row.get("distance_form") else "none"
-            last5_places = [item[4] for item in prev[-5:] if item[4]]
+            last5_places = [item[4] for item in prev[-5:] if item[4] is not None]
             row["recent_form"] = (
-                round(sum(1.0 / place for place in last5_places) / len(last5_places), 4)
+                round(sum(_form_points(place) for place in last5_places) / len(last5_places), 4)
+                if last5_places
+                else None
+            )
+            row["recent_win_rate"] = (
+                round(sum(1 for place in last5_places if place == 1) / len(last5_places), 4)
+                if last5_places
+                else None
+            )
+            row["recent_unplaced_rate"] = (
+                round(sum(1 for place in last5_places if place == 0) / len(last5_places), 4)
                 if last5_places
                 else None
             )
@@ -565,7 +599,37 @@ def apply_history(rows: list[dict], extra_events: dict[str, list[tuple]] | None 
             row["driver_change"] = 0
             row["distance_starts_prior"] = 0
             row["recent_form"] = None
+            row["recent_win_rate"] = None
+            row["recent_unplaced_rate"] = None
             row["distance_form_source"] = "record" if row.get("distance_form") else "none"
+
+
+def _form_points(place) -> float:
+    """1/placering, och 0 för oplacerad/galopp/diskad (placering 0)."""
+    try:
+        number = float(place)
+    except (TypeError, ValueError):
+        return 0.0
+    return 1.0 / number if number >= 1 else 0.0
+
+
+def _set_rest_features(row: dict, prev: list[tuple]) -> None:
+    """Dagar sedan senaste start och antal starter senaste 90 dagarna."""
+    row["days_since_last"] = None
+    row["starts_last_90d"] = 0
+    try:
+        today = date.fromisoformat(str(row.get("date") or "")[:10])
+    except ValueError:
+        return
+    days = []
+    for item in prev:
+        try:
+            days.append((today - date.fromisoformat(str(item[0])[:10])).days)
+        except ValueError:
+            continue
+    if days:
+        row["days_since_last"] = min(days)
+        row["starts_last_90d"] = sum(1 for d in days if 0 <= d <= 90)
 
 
 PREFERRED_FIELDS = [
@@ -600,6 +664,10 @@ PREFERRED_FIELDS = [
     "place",
     "won",
     "final_odds",
+    "galloped",
+    "disqualified",
+    "start_distance",
+    "handicap_m",
     "market_implied_prob",
     "market_share_pool",
     "market_share_missing",
@@ -608,6 +676,10 @@ PREFERRED_FIELDS = [
     "distance_starts_prior",
     "prior_starts",
     "recent_form",
+    "recent_win_rate",
+    "recent_unplaced_rate",
+    "days_since_last",
+    "starts_last_90d",
     "life_win_pct",
     "life_place_pct",
     "life_starts",
@@ -962,12 +1034,35 @@ def append_history_rows(rows: list[dict]) -> None:
         handle.flush()
 
 
+def _csv_rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
 def finalize_history(jsonl: Path | None = None, out: Path | None = None) -> int:
-    """Bygg tränings-CSV med tränarbyte och distansform från hela checkpointen."""
+    """Bygg tränings-CSV med tränarbyte och distansform från hela checkpointen.
+
+    Rader som redan finns i CSV:n men inte i checkpointen behålls. Förut
+    skrev en ny klon (utan data/history/) över hela historiken med bara de
+    nyhämtade dagarna.
+    """
+    target = Path(out) if out else HISTORY_CSV
     rows = load_history_rows(jsonl)
+    have = {(str(r.get("race_id") or ""), norm_id(r.get("horse_id")) or "") for r in rows}
+    kept = 0
+    for row in _csv_rows(target):
+        key = (str(row.get("race_id") or ""), norm_id(row.get("horse_id")) or "")
+        if key in have:
+            continue
+        have.add(key)
+        rows.append(row)
+        kept += 1
+    if kept:
+        print(f"behåller {kept} rader från befintlig {target.name}", flush=True)
     rows.sort(key=lambda row: (str(row.get("date") or ""), str(row.get("race_id") or ""), row.get("start_number") or 0))
     apply_history(rows)
-    target = Path(out) if out else HISTORY_CSV
     write_csv(target, rows)
     horses = {norm_id(row.get("horse_id")) for row in rows if norm_id(row.get("horse_id"))}
     print(f"skrev {target} rader={len(rows)} hästar={len(horses)}", flush=True)
@@ -1123,6 +1218,16 @@ def supplement_horses(horse_ids: list[str], before: str, per_horse: int = 8) -> 
     return added
 
 
+def history_last_date(path: Path | None = None) -> date | None:
+    """Senaste datum i tränings-CSV:n."""
+    last = None
+    for row in _csv_rows(Path(path) if path else HISTORY_CSV):
+        text = str(row.get("date") or "")[:10]
+        if text and (last is None or text > last):
+            last = text
+    return date.fromisoformat(last) if last else None
+
+
 def parse_cli_date(text: str) -> date:
     return datetime.strptime(text, "%Y-%m-%d").date()
 
@@ -1192,6 +1297,11 @@ def expand_main(argv: list[str]) -> int:
         help="Omgång vars startande hästar styr kompletteringen, t.ex. V85_2026-10-10_5_6.",
     )
     parser.add_argument(
+        "--update",
+        action="store_true",
+        help="Hämta bara dagarna efter sista datum i data/atg_starters.csv fram till igår.",
+    )
+    parser.add_argument(
         "--finalize-only",
         action="store_true",
         help="Bygg bara CSV från data/history/starters.jsonl.",
@@ -1216,6 +1326,15 @@ def expand_main(argv: list[str]) -> int:
         TARGET_HORSES.write_text("\n".join(sorted(target)) + "\n", encoding="utf-8")
         print(f"  {len(target)} startande, tävlingsdag {game_date}", flush=True)
 
+    if args.update and not args.from_date:
+        last = history_last_date()
+        if last is not None:
+            args.from_date = (last + timedelta(days=1)).isoformat()
+            if not args.to_date:
+                args.to_date = (stockholm_today() - timedelta(days=1)).isoformat()
+            if args.from_date > args.to_date:
+                print(f"Historiken är redan uppdaterad till {last.isoformat()}.", flush=True)
+                return 0
     if args.to_date:
         end = parse_cli_date(args.to_date)
     elif game_date:
@@ -1254,7 +1373,7 @@ def expand_main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     try:
-        if "--expand" in sys.argv or "--finalize-only" in sys.argv:
+        if any(flag in sys.argv for flag in ("--expand", "--finalize-only", "--update")):
             raise SystemExit(expand_main(sys.argv[1:]))
         main()
     except KeyboardInterrupt:

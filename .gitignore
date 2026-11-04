@@ -11,6 +11,8 @@ data/live/
 data/history/
 data/raw/
 data/calibration_history.jsonl
+data/model_cache/
+data/odds_snapshots.jsonl
 
 # privacy-guard: local secrets, logs, and editor state
 .env.*

@@ -1,0 +1,36 @@
+#trav-mvp-panel {
+  position: fixed; right: 16px; bottom: 16px; z-index: 2147483646;
+  width: min(340px, calc(100vw - 32px)); max-height: 70vh; overflow: auto;
+  padding: 12px 14px; border-radius: 14px; border: 1px solid #d6dee8;
+  background: #ffffff; color: #13202f; box-shadow: 0 18px 40px rgba(19, 32, 47, 0.22);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+#trav-mvp-panel .tm-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+#trav-mvp-panel .tm-x { border: 0; background: transparent; font-size: 20px; cursor: pointer; color: inherit; }
+#trav-mvp-panel .tm-legs { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+#trav-mvp-panel .tm-legs li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+#trav-mvp-panel .tm-leg { width: 46px; font-weight: 700; color: #1c4b6e; }
+#trav-mvp-panel .tm-chip {
+  min-width: 28px; padding: 3px 7px; border-radius: 999px; border: 1px solid #0e8f7a;
+  background: #e6f6f2; color: #0b6b5c; font-weight: 700; cursor: pointer;
+}
+#trav-mvp-panel .tm-chip.tm-done { background: #0e8f7a; color: #fff; text-decoration: line-through; }
+#trav-mvp-panel .tm-res { color: #5a6878; font-size: 11.5px; margin-left: 4px; }
+#trav-mvp-panel .tm-status { margin: 8px 0 4px; color: #5a6878; }
+#trav-mvp-panel .tm-actions { display: flex; gap: 6px; }
+#trav-mvp-panel .tm-actions button {
+  flex: 1; padding: 7px 8px; border-radius: 8px; border: 1px solid #d6dee8; background: #fff;
+  color: #13202f; font-weight: 600; cursor: pointer;
+}
+#trav-mvp-panel .tm-actions .tm-primary { background: #0e8f7a; border-color: #0e8f7a; color: #fff; }
+#trav-mvp-panel .tm-actions button:disabled { opacity: 0.5; cursor: default; }
+#trav-mvp-panel .tm-fine { margin: 8px 0 0; font-size: 11px; color: #5a6878; }
+.trav-mvp-hilite { outline: 3px solid #f5a524 !important; outline-offset: 2px !important; border-radius: 6px; }
+@media (prefers-color-scheme: dark) {
+  #trav-mvp-panel { background: #121a24; color: #e8eef5; border-color: #2c3a4a; }
+  #trav-mvp-panel .tm-leg { color: #8cc6ff; }
+  #trav-mvp-panel .tm-actions button { background: #182330; color: #e8eef5; border-color: #2c3a4a; }
+}
+#trav-mvp-panel .tm-leg { border: 0; background: transparent; text-align: left; padding: 0; cursor: pointer; font: inherit; font-weight: 700; }
+#trav-mvp-panel li.tm-open { background: rgba(245, 165, 36, 0.14); border-radius: 8px; }
+#trav-mvp-panel li.tm-legdone .tm-leg::after { content: " ✓"; color: #0e8f7a; }

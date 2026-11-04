@@ -32,6 +32,7 @@ if str(SCRIPTS) not in sys.path:
 
 from fetch_atg_sample import (  # noqa: E402
     GAME_TYPES,
+    VGameHit,
     HISTORY_CSV,
     LIVE_DIR,
     LIVE_GAME_TYPES,
@@ -47,9 +48,12 @@ from fetch_atg_sample import (  # noqa: E402
     save_live_payloads,
     stockholm_today,
 )
-from mvp_core import run_mvp, score_starters  # noqa: E402
+from mvp_core import load_or_train, score_starters  # noqa: E402
 from news_signal import gather_news  # noqa: E402
 from decision_layer import RowCandidate, decide, source_text  # noqa: E402
+from tips import tips_summary  # noqa: E402
+import atg_export  # noqa: E402
+import notify as notifier  # noqa: E402
 
 DISCLAIMER = (
     "Personlig analys, inte finansiell rådgivning och inte speltips. "
@@ -297,6 +301,7 @@ def track_calibration_history(
     """
     record = {
         "timestamp": datetime.now(STOCKHOLM).isoformat(timespec="seconds"),
+        "trained_at": metrics.get("trained_at"),
         "cut_date": metrics.get("cut_date"),
         "n_total": metrics.get("n_total"),
         "n_train": metrics.get("n_train"),
@@ -321,8 +326,12 @@ def track_calibration_history(
                 previous.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
-    with history_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    # Samma cachade modell loggas bara en gång, annars blir drifttrenden brus.
+    if not (previous and record["trained_at"] and previous[-1].get("trained_at") == record["trained_at"]):
+        with history_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    else:
+        previous = previous[:-1]
 
     trailing = previous[-trailing_n:]
     if len(trailing) < 5:
@@ -476,6 +485,7 @@ def render_report(
     decision,
     drift: dict,
     paths: dict[str, Path],
+    extra_lines: list[str] | None = None,
 ) -> str:
     lines = [
         DISCLAIMER,
@@ -489,31 +499,32 @@ def render_report(
         f"Dag: {hit_date}   Status: {status or '–'}   Bana: {track or '–'}",
         f"Start: {start_time or '–'}   Avdelningar: {len(suggestion['legs'])}",
         (
-            f"Modell: HistGradientBoosting tränad på {n_full} starter före "
-            f"{metrics.get('cut_date')} ({HISTORY_CSV.name}). "
-            "Samma modell kalibreras på holdouten och scorar live. "
-            "Varianten utan aktuella odds utelämnar market_implied_prob, "
-            "market_share_pool och market_share_missing."
+            f"Modell: grundmodell (HistGradientBoosting, {n_full} starter t.o.m. "
+            f"{metrics.get('data_through')}) blandad med marknaden per lopp (Benter). "
+            f"Vikter a={metrics.get('blend', {}).get('a', 0):.2f} (modell), "
+            f"b={metrics.get('blend', {}).get('b', 0):.2f} (marknad). Sannolikheterna summerar till 1 per lopp."
         ),
         (
-            f"Tidsplit-test (före {metrics.get('cut_date')} / från {metrics.get('cut_date')}): "
-            f"log-loss {_fmt(metrics.get('log_loss'), '.4f')}, "
-            f"Brier {_fmt(metrics.get('brier'), '.4f')}, "
-            f"AUC {_fmt(metrics.get('roc_auc'), '.4f')}, "
-            f"top-1 modell {metrics.get('top1_model_count')}/{metrics.get('n_races')} "
+            f"Osedda lopp från {metrics.get('eval_from')} ({metrics.get('n_races')} lopp): "
+            f"fel per lopp modell {_fmt(metrics.get('race_logloss_model'), '.4f')} / "
+            f"marknad {_fmt(metrics.get('race_logloss_market'), '.4f')} (lägre är bättre). "
+            f"Top-1 modell {metrics.get('top1_model_count')}/{metrics.get('n_races')} "
             f"= {_fmt(metrics.get('top1_model'), '.1%')}, "
             f"marknadsfavorit {metrics.get('top1_market_count')}/{metrics.get('n_races')} "
             f"= {_fmt(metrics.get('top1_market'), '.1%')}."
         ),
         (
-            f"Historik mot live-startlistan: {n_hist_horses}/{n_starters} "
+            f"Historik mot startlistan: {n_hist_horses}/{n_starters} "
             f"({(n_hist_horses / n_starters) if n_starters else 0:.1%}) har minst en tidigare start. "
             f"Distansform från tidigare starter i samma klass: {n_distance_form}/{n_starters} "
             f"({(n_distance_form / n_starters) if n_starters else 0:.1%}). "
-            "Saknas tidigare start blir tränarbyte=0. Saknas samma distansklass används rekordet i klassen."
+            "Oplacerad/galopp räknas som 0 i formen."
         ),
-        "marknad = normaliserad 1/vinnarodds (historiskt stängningsodds, live är aktuellt odds). value = model_p / marknad.",
+        "marknad = normaliserad 1/vinnarodds (saknas odds: V-spelets streck). value = model_p / marknad.",
         "Personlig analys. Inga kuponger skickas och inga spel läggs.",
+    ]
+    lines += list(extra_lines or [])
+    lines += [
         "",
         "════════════════════════════════════════",
         "ENKEL VINNARRAD  (högst model_p per avdelning)",
@@ -538,7 +549,7 @@ def render_report(
     lines.append("")
     for leg in suggestion["legs"]:
         spik = leg["spik"]
-        role = "spik" if leg["bank"] else "öppen"
+        role = "klar etta" if leg["bank"] else "öppen"
         lines.append(
             f"Avd {leg['leg']}  #{spik['start_number']} {spik['horse_name']}  "
             f"model_p={spik['model_p']:.3f}  rå={_fmt(spik.get('model_p_raw'), '.3f')}  "
@@ -750,55 +761,272 @@ def _parse_date(text: str):
     return datetime.strptime(text, "%Y-%m-%d").date()
 
 
+DEFAULT_BUDGET = 100.0
+ODDS_SNAPSHOTS = LIVE_DIR.parent / "odds_snapshots.jsonl"
+STALE_HISTORY_DAYS = 7
+
+
+def _trackcode(game: dict, rows: list[dict]) -> int | None:
+    """ATG:s numeriska bankod: från spel-id (V85_2025-10-25_7_3 → 7) eller loppets bana."""
+    parts = str(game.get("id") or "").split("_")
+    if len(parts) >= 3 and parts[2].isdigit():
+        return int(parts[2])
+    for row in rows:
+        try:
+            return int(row.get("track_id"))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def load_game_file(path: Path, game_type: str | None) -> tuple[VGameHit, dict]:
+    """Offline-läge: en sparad games/{id}-JSON i stället för ATG:s API."""
+    game = json.loads(Path(path).read_text(encoding="utf-8"))
+    gtype = normalize_game_type(game_type or game.get("type") or str(game.get("id", "")).split("_")[0])
+    if gtype is None:
+        raise ValueError(f"Okänd speltyp i {path}. Ange --game-type.")
+    races = game.get("races") or []
+    day = str((races[0].get("date") if races else "") or "")[:10]
+    if not day:
+        parts = str(game.get("id") or "").split("_")
+        day = parts[1] if len(parts) > 1 else ""
+    hit = VGameHit(
+        game_type=gtype,
+        game_id=str(game.get("id") or Path(path).stem),
+        date=day,
+        status=str(game.get("status") or "fil"),
+        start_time=(races[0].get("startTime") if races else None),
+        calendar={},
+    )
+    return hit, game
+
+
+def collect_warnings(scored: pd.DataFrame, metrics: dict, game_date: str, news) -> list[str]:
+    warnings: list[str] = []
+    last = metrics.get("data_through")
+    try:
+        age = (pd.Timestamp(game_date) - pd.Timestamp(last)).days
+    except (TypeError, ValueError):
+        age = None
+    if age is not None and age > STALE_HISTORY_DAYS:
+        warnings.append(
+            f"Historiken slutar {last}, {age} dagar före omgången. Formen saknar de senaste "
+            "starterna. Kör: python scripts/fetch_atg_sample.py --update"
+        )
+    by_leg = scored.groupby("leg")["market_source"].first()
+    no_market = [int(leg) for leg, src in by_leg.items() if src == "none"]
+    pool_only = [int(leg) for leg, src in by_leg.items() if src == "pool"]
+    if no_market:
+        warnings.append(
+            "Ingen marknad (varken vinnarodds eller streck) i avd "
+            + ", ".join(map(str, no_market))
+            + ". Där används bara grundmodellen och inga spikar sätts."
+        )
+    if pool_only:
+        warnings.append(
+            "Vinnarodds saknas i avd " + ", ".join(map(str, pool_only))
+            + ". V-spelets streck används som marknad. Kör igen närmare start för säkrare tips."
+        )
+    if getattr(news, "failed", False) and getattr(news, "warning", ""):
+        warnings.append(news.warning)
+    return warnings
+
+
+def write_exports(
+    *,
+    hit: VGameHit,
+    tips: dict,
+    scored: pd.DataFrame,
+    trackcode: int | None,
+    out_dir: Path,
+) -> dict:
+    """Skriv kupongen som text att klistra in, ATG-XML och JSON för tillägget."""
+    system = tips["system"]
+    legs = [(leg["leg"], leg["numbers"]) for leg in system["legs"]]
+    reserves = {leg["leg"]: leg["reserves"] for leg in system["legs"]}
+    race_ids = {int(leg): str(rid) for leg, rid in scored.groupby("leg")["race_id"].first().items()}
+    safe_id = hit.game_id.replace("/", "_")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result: dict = {"notation": system["notation"], "files": {}, "errors": []}
+
+    text_path = out_dir / f"coupon_{safe_id}.txt"
+    text = atg_export.to_paste_text(legs, hit.game_type)
+    text += "\nReserver: " + "  ".join(
+        f"avd {leg}: {', '.join(map(str, nums))}" for leg, nums in reserves.items() if nums
+    ) + "\n"
+    text_path.write_text(text, encoding="utf-8")
+    result["files"]["text"] = str(text_path)
+    result["paste_text"] = text
+
+    payload = atg_export.extension_payload(
+        legs,
+        game_type=hit.game_type,
+        game_id=hit.game_id,
+        date=hit.date,
+        reserves=reserves,
+        race_ids=race_ids,
+        trackcode=trackcode,
+    )
+    json_path = out_dir / f"coupon_{safe_id}.json"
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    result["files"]["extension_json"] = str(json_path)
+    result["extension_payload"] = payload
+
+    if atg_export.xml_supported(hit.game_type):
+        try:
+            xml = atg_export.to_atg_xml(
+                [atg_export.Coupon(legs, reserves)],
+                game_type=hit.game_type,
+                date=hit.date,
+                trackcode=trackcode,
+            )
+            xml_path = out_dir / atg_export.atg_filename(xml, hit.game_type, hit.date)
+            for old in out_dir.glob(f"trav-mvp_{hit.game_type}_{hit.date}_*.xml"):
+                old.unlink(missing_ok=True)
+            xml_path.write_text(xml, encoding="utf-8")
+            result["files"]["atg_xml"] = str(xml_path)
+        except atg_export.ExportError as exc:
+            result["errors"].append(str(exc))
+    return result
+
+
+def append_odds_snapshot(scored: pd.DataFrame, hit: VGameHit, path: Path = ODDS_SNAPSHOTS) -> None:
+    """Logga odds och streck vid körningen. Behövs för att senare kunna
+    skatta blandningen mot tidiga odds i stället för stängningsodds."""
+    now = datetime.now(STOCKHOLM).isoformat(timespec="seconds")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            for _, row in scored.iterrows():
+                handle.write(
+                    json.dumps(
+                        {
+                            "run_ts": now,
+                            "game_id": hit.game_id,
+                            "start_time": hit.start_time,
+                            "race_id": row.get("race_id"),
+                            "start_number": _num(row.get("start_number"), 0),
+                            "vinnare_odds": _num(row.get("final_odds"), 2),
+                            "market_implied_prob": _num(row.get("market_implied_prob"), 6),
+                            "pool_share": _num(row.get("market_share_pool"), 6),
+                            "model_p": _num(row.get("model_p"), 6),
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+    except OSError:
+        pass
+
+
+def render_tips_section(tips: dict, warnings: list[str], exports: dict) -> list[str]:
+    system = tips["system"]
+    lines = ["", "════════════════════════════════════════", "VARNINGAR", "════════════════════════════════════════"]
+    lines += [f"⚠ {w}" for w in warnings] or ["Inga."]
+    lines += [
+        "",
+        "════════════════════════════════════════",
+        "SPIKAR  (starka favoriter värda att stå ensamma på)",
+        "════════════════════════════════════════",
+    ]
+    if tips["spikes"]:
+        for spike in tips["spikes"]:
+            odds = f"odds {spike['odds']:.2f}" if spike.get("odds") else "odds –"
+            lines.append(
+                f"Avd {spike['leg']}  #{spike['start_number']} {spike['horse_name']}  "
+                f"[{'STARK SPIK' if spike['level'] == 'stark' else 'spik'}]  "
+                f"{spike['p']:.0%} vinstchans · {odds} · {spike['note']}"
+            )
+    else:
+        lines.append("Inga avdelningar med en tillräckligt klar favorit.")
+    for leg in tips["legs"]:
+        if not leg["spike_level"] and "ingen spik" in leg["spike_note"]:
+            lines.append(f"Avd {leg['leg']}: {leg['spike_note']}")
+    lines += [
+        "",
+        "════════════════════════════════════════",
+        "VALUE  (högre chans än streck eller odds säger)",
+        "════════════════════════════════════════",
+    ]
+    if tips["value_horses"]:
+        for horse in tips["value_horses"]:
+            lines.append(f"Avd {horse['leg']}  #{horse['start_number']} {horse['horse_name']}  {horse['reason']}")
+    else:
+        lines.append("Inga tydliga value-hästar.")
+    lines += [
+        "",
+        "════════════════════════════════════════",
+        f"SYSTEM INOM BUDGET  ({system['budget']:.0f} kr, {system['mode']})",
+        "════════════════════════════════════════",
+        f"{system['game_type']} {system['notation']}",
+        (
+            f"{system['n_rows']} rader × {system['row_price']:.2f} kr = {system['cost_sek']:.2f} kr. "
+            f"Chans alla rätt ≈ {system['p_all_correct']:.2%}."
+        ),
+        "  " + "  ".join(f"{k}: {v:.1%}" for k, v in system["p_correct"].items()),
+    ]
+    for leg in system["legs"]:
+        tag = (" (spik)" if len(leg["numbers"]) == 1 else " (spik, garderad)") if leg["spike_level"] else ""
+        lines.append(
+            f"  Avd {leg['leg']}: {', '.join(map(str, leg['numbers']))}{tag}  "
+            f"täcker {leg['covered_p']:.0%}  reserver {', '.join(map(str, leg['reserves'])) or '–'}"
+        )
+    lines += [
+        "",
+        "════════════════════════════════════════",
+        "TILL ATG  (lämna in själv)",
+        "════════════════════════════════════════",
+        "Klistra in / bocka av:",
+    ]
+    lines += ["  " + line for line in exports.get("paste_text", "").strip().splitlines()]
+    files = exports.get("files", {})
+    if files.get("atg_xml"):
+        lines.append(f"ATG-fil: {files['atg_xml']}")
+        lines.append("  Ladda upp på atg.se/spel/reducerat → lämna fil (inloggad). Kontrollera och betala själv.")
+    for error in exports.get("errors", []):
+        lines.append(f"ATG-fil skrevs inte: {error}")
+    if files.get("extension_json"):
+        lines.append(f"Webbläsartillägget: klistra in {files['extension_json']}")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Hämta nästa V75/V85 och skriv en föreslagen vinnarrad. Lägger inga spel."
+        description="Hämta nästa V75/V85 och skriv förslag, system och ATG-fil. Lägger inga spel."
     )
-    parser.add_argument(
-        "--days",
-        type=int,
-        default=14,
-        help="Antal dagar framåt från startdatum, inklusive idag (standard 14).",
-    )
-    parser.add_argument(
-        "--date",
-        default=None,
-        help="Startdatum YYYY-MM-DD. Standard är idag i Europe/Stockholm.",
-    )
+    parser.add_argument("--days", type=int, default=14, help="Antal dagar framåt (standard 14).")
+    parser.add_argument("--date", default=None, help="Startdatum YYYY-MM-DD. Standard idag (Stockholm).")
     parser.add_argument(
         "--game-type",
         default=None,
-        help=(
-            "Speltyp: V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD eller LD. "
-            "Utan argument söks V75 och därefter V85."
-        ),
+        help="V75, V85, V86, V64, V65, V5, V4, V3, GS75, DD eller LD. Utan argument: V75, sedan V85.",
     )
+    parser.add_argument("--game-file", type=Path, default=None, help="Offline: sparad games/{id}-JSON.")
+    parser.add_argument("--budget", type=float, default=DEFAULT_BUDGET, help="Systembudget i kr (standard 100).")
     parser.add_argument(
-        "--max-rows",
-        type=int,
-        default=50,
-        help="Max antal rankade rader att beräkna/visa (standard 50).",
+        "--mode",
+        choices=("prob", "value"),
+        default="prob",
+        help="prob = maximal chans för alla rätt, value = föredra understreckade hästar.",
     )
+    parser.add_argument("--max-rows", type=int, default=50, help="Max antal rankade rader (standard 50).")
+    parser.add_argument("--candidates-per-leg", type=int, default=4, help="Topphästar per avdelning i rankningen.")
+    parser.add_argument("--news", action="store_true", help="Sök nyheter om skador/strykningar (av som standard).")
+    parser.add_argument("--no-news", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--max-news-queries", type=int, default=12, help="Max antal nyhetssökningar.")
+    parser.add_argument("--no-cache", action="store_true", help="Träna om modellen även om cachen gäller.")
     parser.add_argument(
-        "--candidates-per-leg",
-        type=int,
-        default=4,
-        help="Hur många topphästar (på model_p) per avdelning som ingår i rankningen (standard 4).",
-    )
-    parser.add_argument(
-        "--no-news",
-        action="store_true",
-        help="Hoppa över nyhetsinhämtningen (ingen nätsökning efter skador/strykningar).",
-    )
-    parser.add_argument(
-        "--max-news-queries",
-        type=int,
-        default=12,
-        help="Max antal nyhetssökningar per körning (standard 12).",
+        "--notify",
+        default="",
+        help="Skicka sammanfattningen: telegram, slack eller telegram,slack.",
     )
     args = parser.parse_args(argv)
     if args.days < 1:
         print("days måste vara minst 1", file=sys.stderr)
+        return 2
+    notify_channels = {c.strip().lower() for c in args.notify.split(",") if c.strip()}
+    if notify_channels - {"telegram", "slack"}:
+        print("--notify tar telegram och/eller slack", file=sys.stderr)
         return 2
     if args.game_type:
         game_types = (normalize_game_type(args.game_type),)
@@ -809,45 +1037,55 @@ def main(argv: list[str] | None = None) -> int:
     else:
         game_types = LIVE_GAME_TYPES
 
-    start = _parse_date(args.date) if args.date else stockholm_today()
-    print(
-        f"Söker {'/'.join(game_types)} från {start.isoformat()} och {args.days - 1} dagar framåt "
-        "(Europe/Stockholm). Hämtar kalender med paus mellan anrop…"
-    )
-    discovered = discover_vgame(start, days=args.days, game_types=game_types)
     LIVE_DIR.mkdir(parents=True, exist_ok=True)
     text_path = LIVE_DIR / "suggested_rows.txt"
     json_path = LIVE_DIR / "suggested_rows.json"
 
-    if discovered.hit is None:
-        report = render_no_game(start.isoformat(), args.days, discovered)
-        text_path.write_text(report, encoding="utf-8")
-        json_path.write_text(
-            json.dumps(
-                {
-                    "disclaimer": DISCLAIMER,
-                    "found": False,
-                    "start": start.isoformat(),
-                    "days": args.days,
-                    "placeholders": discovered.placeholders,
-                    "errors": discovered.errors,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        print(report, end="")
-        return 0
+    def send(payload: dict) -> None:
+        if not notify_channels:
+            return
+        message = "\n".join(notifier.summary_lines(payload))
+        for result in notifier.notify(
+            message, telegram="telegram" in notify_channels, slack="slack" in notify_channels
+        ):
+            print(f"Notis {result.channel}: {'ok' if result.ok else 'FEL'} – {result.detail}")
 
-    hit = discovered.hit
-    print(f"Hittade {hit.game_type} {hit.game_id} ({hit.status}). Hämtar spelomgång…")
-    try:
-        game = fetch_game(hit.game_id)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
-        print(f"Kunde inte hämta {hit.game_id}: {exc}", file=sys.stderr)
-        return 1
+    if args.game_file:
+        try:
+            hit, game = load_game_file(args.game_file, args.game_type)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            print(f"Kunde inte läsa {args.game_file}: {exc}", file=sys.stderr)
+            return 2
+        print(f"Offline: {hit.game_type} {hit.game_id} från {args.game_file}")
+    else:
+        start = _parse_date(args.date) if args.date else stockholm_today()
+        print(
+            f"Söker {'/'.join(game_types)} från {start.isoformat()} och {args.days - 1} dagar framåt "
+            "(Europe/Stockholm). Hämtar kalender med paus mellan anrop…"
+        )
+        discovered = discover_vgame(start, days=args.days, game_types=game_types)
+        if discovered.hit is None:
+            report = render_no_game(start.isoformat(), args.days, discovered)
+            payload = {
+                "disclaimer": DISCLAIMER,
+                "found": False,
+                "start": start.isoformat(),
+                "days": args.days,
+                "placeholders": discovered.placeholders,
+                "errors": discovered.errors,
+            }
+            text_path.write_text(report, encoding="utf-8")
+            json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            print(report, end="")
+            send(payload)
+            return 0
+        hit = discovered.hit
+        print(f"Hittade {hit.game_type} {hit.game_id} ({hit.status}). Hämtar spelomgång…")
+        try:
+            game = fetch_game(hit.game_id)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            print(f"Kunde inte hämta {hit.game_id}: {exc}", file=sys.stderr)
+            return 1
 
     rows = rows_from_game(game, hit.game_type, require_results=False)
     problem = assess_card(game, rows, hit.game_type)
@@ -862,12 +1100,12 @@ def main(argv: list[str] | None = None) -> int:
             date=hit.date,
         )
         print(problem["message"], file=sys.stderr)
+        send({"found": False, "message": problem["message"]})
         return int(problem["code"])
     if not HISTORY_CSV.exists():
         print(
             f"Saknar historik: {HISTORY_CSV}. Kör först "
-            "python scripts/fetch_atg_sample.py --expand --from-date 2025-10-10 "
-            "--to-date 2026-10-09 --game-id V85_2026-10-10_5_6",
+            "python scripts/fetch_atg_sample.py --expand --lookback-days 365",
             file=sys.stderr,
         )
         return 1
@@ -879,34 +1117,34 @@ def main(argv: list[str] | None = None) -> int:
     paths["json"] = json_path
     track = next((row.get("track_name") for row in rows if row.get("track_name")), "")
 
-    print("Söker trav-nyheter (skador/strykningar/form)…")
+    use_news = args.news and not args.no_news
     news = gather_news(
         track_name=track,
         horse_names=sorted({r.get("horse_name") for r in rows if r.get("horse_name")}),
         driver_names=sorted({r.get("driver_name") for r in rows if r.get("driver_name")}),
         trainer_names=sorted({r.get("trainer_name") for r in rows if r.get("trainer_name")}),
         max_entity_queries=args.max_news_queries,
-        enabled=not args.no_news,
+        enabled=use_news,
     )
-    print(f"  {news.note or ('nyhetssteg avstängt' if not news.queried else 'klart')}")
 
-    print("Tränar modell på historiska starter…")
-    evaluation = run_mvp(HISTORY_CSV)
-    if evaluation.fitted is None or evaluation.fitted_no_odds is None:
+    print("Laddar modellen (tränar om om historiken ändrats)…")
+    evaluation = load_or_train(HISTORY_CSV, use_cache=not args.no_cache)
+    if evaluation.fitted is None:
         print("Modellen kunde inte tränas.", file=sys.stderr)
         return 1
     fitted = evaluation.fitted
     drift = track_calibration_history(evaluation.metrics)
-    frame = pd.DataFrame(rows)
-    scored = score_starters(fitted, frame)
-    scored_no_odds = score_starters(evaluation.fitted_no_odds, frame)
-    scored["model_p_no_odds"] = scored_no_odds["model_p"].to_numpy()
-    scored["model_p_no_odds_raw"] = scored_no_odds["model_p_raw"].to_numpy()
+    scored = score_starters(fitted, pd.DataFrame(rows))
     scored = apply_news_adjustments(scored, news.adjustments)
     spec = GAME_TYPES[normalize_game_type(hit.game_type)]
     combo_odds = combo_odds_table(game, spec["pool_key"]) if spec["combo"] else None
     suggestion = build_suggestion(scored, combo_odds=combo_odds)
     ranked = rank_candidate_rows(scored, max_rows=args.max_rows, per_leg=args.candidates_per_leg)
+    tips = tips_summary(scored, game_type=hit.game_type, budget=args.budget, mode=args.mode)
+    warnings = collect_warnings(scored, evaluation.metrics, hit.date, news)
+    trackcode = _trackcode(game, rows)
+    exports = write_exports(hit=hit, tips=tips, scored=scored, trackcode=trackcode, out_dir=LIVE_DIR)
+    append_odds_snapshot(scored, hit)
     legs_open = sum(1 for leg in suggestion["legs"] if not leg["bank"])
     decision = decide(
         [
@@ -914,9 +1152,7 @@ def main(argv: list[str] | None = None) -> int:
             for r in ranked["rows"]
         ],
         legs_open=legs_open,
-        news_flags=tuple(
-            ([news.warning] if news.failed and news.warning else []) + list(news.flags)
-        ),
+        news_flags=tuple(([news.warning] if news.failed and news.warning else []) + list(news.flags)),
     )
     n_hist = sum(1 for row in rows if (row.get("prior_starts") or 0) > 0)
     n_dist = sum(1 for row in rows if (row.get("distance_starts_prior") or 0) > 0)
@@ -938,6 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
         decision=decision,
         drift=drift,
         paths=paths,
+        extra_lines=render_tips_section(tips, warnings, exports),
     )
     text_path.write_text(report, encoding="utf-8")
     payload = {
@@ -950,14 +1187,27 @@ def main(argv: list[str] | None = None) -> int:
         "status": game.get("status") or hit.status,
         "start_time": hit.start_time,
         "track_name": track,
+        "trackcode": trackcode,
+        "atg_url": f"https://www.atg.se/spel/{hit.game_id}",
         "trained_on_rows": fitted.n_rows,
         "evaluation": evaluation.metrics,
+        "backtest": evaluation.backtest,
         "starters_with_history": n_hist,
         "starters_with_distance_form": n_dist,
         "starters": len(rows),
         "history_coverage": (n_hist / len(rows)) if rows else None,
         "distance_form_coverage": (n_dist / len(rows)) if rows else None,
         "history_csv": str(HISTORY_CSV),
+        "warnings": warnings,
+        "market_source": {
+            str(int(leg)): src for leg, src in scored.groupby("leg")["market_source"].first().items()
+        },
+        "system": tips["system"],
+        "spikes": tips["spikes"],
+        "value_horses": tips["value_horses"],
+        "tips_legs": tips["legs"],
+        "exports": {k: v for k, v in exports.items() if k != "extension_payload"},
+        "coupon": exports.get("extension_payload"),
         "enkelrad": suggestion["enkelrad"],
         "value_rad": suggestion["value_rad"],
         "marknad_rad": suggestion["marknad_rad"],
@@ -989,20 +1239,17 @@ def main(argv: list[str] | None = None) -> int:
         },
         "calibration": {
             "ece": evaluation.metrics.get("calibration_ece"),
-            "log_loss_raw": evaluation.metrics.get("log_loss"),
-            "log_loss_calibrated": evaluation.metrics.get("calibrated_log_loss"),
-            "brier_raw": evaluation.metrics.get("brier"),
-            "brier_calibrated": evaluation.metrics.get("calibrated_brier"),
+            "log_loss": evaluation.metrics.get("log_loss"),
+            "brier": evaluation.metrics.get("brier"),
             "reliability_curve": evaluation.calibration_curve,
         },
         "drift": drift,
         "legs": suggestion["legs"],
         "files": {name: str(path) for name, path in paths.items()},
     }
-    json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(report, end="")
+    send(payload)
     return 0
 
 
