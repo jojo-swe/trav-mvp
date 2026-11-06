@@ -4,12 +4,12 @@
 
 ## Aktuellt läge
 
-*Senast inventerat 2026-11-04 av Claude (Cowork).*
+*Senast uppdaterat 2026-11-06 av Claude (Claude Code).*
 
 Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannolikheter per häst, med fokus på **tränarbyte**, **distansbetingad form** och **marknadsprissättning**.
 
 - Huvudbranch: `main`
-- Senaste commit på `main`: 2026-11-04 `21a760a` Merge pull request #6 from jojo-swe/claude/improve-tips-service-uf9dfj
+- Senaste commit på `main`: 2026-11-04 `3327801` Merge pull request #7 from jojo-swe/chore/agents-handover
 - Öppna PR:er: 0
 - Andra brancher på remote: 6
 
@@ -17,7 +17,6 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 
 | Agent/vem | Branch | Status | Beskrivning |
 |-----------|--------|--------|-------------|
-| Claude | `claude/improve-tips-service-uf9dfj` | branch utan PR, senaste commit 2026-11-04 | Ignore the local Recall session log. |
 | Cursor | `cursor/privacy-guard-kit-98db` | branch utan PR, senaste commit 2026-11-01 | Add a privacy-guard kit that blocks personal data in git. |
 | Cursor | `cursor/fix-live-tips-8aed` | branch utan PR, senaste commit 2026-11-01 | Document game types, the numbered coupon and the new exit codes. |
 | Cursor | `cursor/expand-atg-history-0181` | branch utan PR, senaste commit 2026-10-07 | Add a year of Swedish trot starters for V85 scoring. |
@@ -26,12 +25,22 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 
 ## Nästa steg
 
-- Gå igenom brancher utan PR: öppna PR, merga eller radera (fråga användaren innan radering).
+- **Live-validering med nätåtkomst till ATG.** Färdig prompt: `docs/agent-prompts/grok-live-validering.md`.
+  Hämta om ett års historik (diskade hästar saknas i nuvarande CSV), träna om, kör en riktig omgång,
+  validera ATG-filerna mot senaste XSD och kontrollera tilläggets selektorer på atg.se.
+- Användaren laddar själv upp en ATG-fil en gång på atg.se/spel/reducerat → lämna fil och bekräftar att den tas emot.
+- `cursor/*`-brancherna: allt innehåll finns redan i `main` via tidigare squash-merge (PR #3–#5).
+  De kan troligen raderas. Fråga användaren först.
 - Fyll på "Bygga och testa" i AGENTS.md om något saknas eller är fel.
 
 ## Kända problem
 
-- Inga dokumenterade ännu.
+- `data/atg_starters.csv` (t.o.m. 2026-10-07) saknar galopperade/diskade hästar och har en kopia av
+  vinnaroddsen i `market_share_pool`. Koden kompenserar, men backtesten blir för optimistisk tills
+  historiken hämtas om.
+- ATG:s API, uppladdning av ATG-filen och tilläggets selektorer är inte provade mot riktiga atg.se.
+  Molnsandlådan som byggde PR #6 nådde inte ATG.
+- Docker-imagen är inte byggd (compose-filen är validerad).
 
 ## Senaste commits
 
@@ -51,3 +60,5 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | Datum | Agent | Vad som gjordes |
 |-------|-------|-----------------|
 | 2026-11-04 | Claude (Cowork) | Lade till AGENTS.md, HANDOVER.md och CLAUDE.md; inventerade PR:er, brancher och commits. |
+| 2026-11-04 | Claude (Claude Code) | PR #6: databuggar, Benter-blandning, spikar/value/system, reducering, alla spelformer, ATG-fil, tillägg, GUI, Telegram/Slack, driftsättning. |
+| 2026-11-06 | Claude (Claude Code) | Kontrollerade brancher (inget kvar att merga), uppdaterade HANDOVER.md och lade till prompt för live-validering. |
