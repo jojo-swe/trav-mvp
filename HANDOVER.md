@@ -10,7 +10,7 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 
 - Huvudbranch: `main` på `c9f6bd959d8156a686f40a604700b3a4614c5190` (2026-11-06, merge av PR #8). Den här leveransen är inte mergad dit.
 - Arbetsbranch: `agent/grok/live-validering`, startad från den SHA:n med ren arbetskopia.
-- Repot ska förbli privat. Synlighet kontrollerad via GitHub före hämtning och ska kontrolleras igen före push.
+- Repot är privat (`private=true`). Kontrollerat före hämtning och före push.
 - Historik omhämtad för 2025-11-06–2026-11-05. CSV: 81 306 rader, senaste datum 2026-11-05, 6 707 diskade i det nya fönstret. 5 659 äldre rader behölls.
 - Inget spel, ingen inloggning på atg.se, ingen kuponginlämning och ingen deploy.
 
@@ -23,7 +23,7 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | Cursor | `cursor/expand-atg-history-0181` | branch utan PR, senaste commit 2026-10-07 | Add a year of Swedish trot starters for V85 scoring. |
 | Cursor | `cursor/live-vgame-predict-03e9` | branch utan PR, senaste commit 2026-10-07 | Add a live V75/V85 fetch and suggested row. |
 | Cursor | `cursor/add-trav-mvp-files-d3c5` | branch utan PR, senaste commit 2026-10-07 | Add a Streamlit GUI for Trav MVP results. |
-| Grok | `agent/grok/live-validering` | PR öppnas, mergas inte | Ett års ATG-historik, omträning, analys, XML- och selektorkontroll. |
+| Grok | `agent/grok/live-validering` | PR #9 öppen, inte mergad | Ett års ATG-historik, omträning, analys, XML- och selektorkontroll. |
 
 ## Nästa steg
 
@@ -64,4 +64,4 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | 2026-11-04 | Claude (Cowork) | Lade till AGENTS.md, HANDOVER.md och CLAUDE.md; inventerade PR:er, brancher och commits. |
 | 2026-11-04 | Claude (Claude Code) | PR #6: databuggar, Benter-blandning, spikar/value/system, reducering, alla spelformer, ATG-fil, tillägg, GUI, Telegram/Slack, driftsättning. |
 | 2026-11-06 | Claude (Claude Code) | Kontrollerade brancher (inget kvar att merga), uppdaterade HANDOVER.md och lade till prompt för live-validering. |
-| 2026-11-06 | Grok | Live-validering: pytest 62 passed, årshämtning exit 0, omträning, V85-analys och enskilt lopp, fem XML giltiga, selektorer sedda i renderad sida. Ingen merge. |
+| 2026-11-06 | Grok | Live-validering: pytest 62 passed, årshämtning exit 0, omträning, V85-analys och enskilt lopp, fem XML giltiga, selektorer sedda i renderad sida. PR #9, ingen merge. |
