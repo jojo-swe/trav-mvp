@@ -81,3 +81,12 @@ Flera agenter kan jobba här parallellt – utgå alltid från att någon annan 
 #### Övrigt
 
 <!-- Konventioner, miljövariabler, deploy, saker agenter ska undvika. -->
+
+- **Repot ska vara privat.** Gör det aldrig publikt, och ändra inte synlighet, forkar eller
+  åtkomst utan att användaren uttryckligen ber om det. Kontrollera innan du pushar data, t.ex.
+  med `gh repo view --json visibility` eller GitHub-API:t (`"private": true`). Är repot publikt:
+  stoppa, pusha inget och säg till användaren.
+- Lägg inte upp repots innehåll, data eller ATG-filer någon annanstans (gist, pastebin, publika
+  artefakter, chattar med externa tjänster). Länka bara till repot.
+- Lägg aldrig spel, logga aldrig in på atg.se och lämna aldrig in kuponger. ATG förbjuder robotspel.
+  Agenter tar bara fram förslag och filer, och användaren lämnar in själv.
