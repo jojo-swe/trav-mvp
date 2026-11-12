@@ -90,3 +90,7 @@ Flera agenter kan jobba här parallellt – utgå alltid från att någon annan 
   artefakter, chattar med externa tjänster). Länka bara till repot.
 - Lägg aldrig spel, logga aldrig in på atg.se och lämna aldrig in kuponger. ATG förbjuder robotspel.
   Agenter tar bara fram förslag och filer, och användaren lämnar in själv.
+- **Välj billigaste modell som räcker** för underagenter och delsteg. Sök i kod, läs loggar och kolla
+  CI med den minsta modellen (t.ex. Haiku), eller utan underagent. Kodgranskning och tester med en
+  mellanmodell (t.ex. Sonnet). Använd de dyraste modellerna (t.ex. Opus/Fable) bara för planering
+  eller svåra buggar, och säg till användaren först.
