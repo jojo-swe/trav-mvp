@@ -37,7 +37,7 @@ Resultatet hamnar i `data/live/`:
 **Buggar som gav sämre tips, nu rättade**
 
 1. **Galopp och oplacerad räknades inte i formen.** Placering 0 (28 % av alla starter) hoppades över, så fyra galopper och en seger gav perfekt form. Nu räknas de som 0. Formen räknas om från CSV:n vid varje träning, så rättelsen gäller direkt utan ny hämtning.
-2. **Diskade/galopperade hästar slängdes ur historiken.** De hade odds och förlorade, men försvann ur träningen. Fältstorlek och marknad räknades på för få hästar och modellen lärde sig aldrig galopprisken. Parsern behåller dem nu (`place=0`, `galloped`, `disqualified`). Kräver ny hämtning för att slå igenom i historiken.
+2. **Diskade/galopperade hästar slängdes ur historiken.** De hade odds och förlorade, men försvann ur träningen. Fältstorlek och marknad räknades på för få hästar och modellen lärde sig aldrig galopprisken. Parsern behåller dem nu (`place=0`, `galloped`, `disqualified`). Hämtningen 2026-11-06 skrev om fönstret 2025-11-06–2026-11-05 (6 707 diskade starter). 5 659 äldre rader, 2025-10-10–2025-11-05, ligger kvar från den tidigare filen och har fortfarande poolandel lika med vinnaroddsen och inga diskade.
 3. **Poolandelen betydde olika saker.** I historiken var `market_share_pool` en kopia av vinnaroddsen, live var den V-spelets streck. Modellen fick alltså fel värde live. Den används inte längre som feature, bara för streckvärde.
 4. **Saknade vinnarodds förstörde tipsen.** Utan odds (dagar före loppet) fylldes medianen i och modellen blev sämre än slumpen. Nu används streck som marknad, och saknas båda används grundmodellen ensam med en varning.
 5. **Live-modellen såg aldrig de senaste 2,5 månaderna.** Den tränas nu om på all historik. Mått räknas på lopp som inte använts till något.
@@ -56,25 +56,25 @@ Resultatet hamnar i `data/live/`:
 
 ## Hur bra är modellen?
 
-Mätt på 895 lopp (2026-08-28 – 2026-10-07) som varken grundmodellen eller blandningen tränats på:
+Körning 2026-11-06 av `python scripts/train_mvp.py` på `data/atg_starters.csv`: 81 306 starter (2025-10-10–2026-11-05), varav 60 978 i träning och 20 328 i test. Grundmodellen är tränad på datum före 2026-08-12. Blandningen skattas på 2026-08-12–2026-09-23. Måtten nedan är den senare, helt osedda halvan av testet: 943 lopp från 2026-09-23. Live-modellen tränas sedan om på allt t.o.m. 2026-11-05 och ingår inte i tabellen.
 
 | | Modell + marknad | Bara marknad | Grundmodell utan odds |
 |--|--|--|--|
-| Fel per lopp (−log p vinnare, lägre bättre) | **1,553** | 1,566 | 1,876 |
-| Vinnaren som etta | **44,1 %** | 43,4 % | 31,3 % |
+| Fel per lopp (−log p vinnare, lägre bättre) | **1,6865** | 1,6926 | 2,0085 |
+| Vinnaren som etta | **42,1 %** (397/943) | 42,1 % (397/943) | 29,1 % (274/943) |
 
-Modellens favorit per chansnivå, samma lopp:
+Modellens favorit per chansnivå, samma 943 lopp. Avkastningen är 1 kr på vinnare till stängningsodds:
 
-| Modellens chans | Lopp | Snitt chans | Vann |
-|--|--|--|--|
-| 30–40 % | 261 | 35,0 % | 33,0 % |
-| 40–50 % | 220 | 44,9 % | 47,7 % |
-| 50–60 % | 141 | 54,6 % | 56,7 % |
-| 60–100 % | 123 | 68,1 % | 71,5 % |
+| Modellens chans | Lopp | Snitt chans | Vann | Avkastning |
+|--|--|--|--|--|
+| 30–40 % | 306 | 35,0 % | 35,3 % | −5,8 % |
+| 40–50 % | 227 | 45,0 % | 44,9 % | −6,4 % |
+| 50–60 % | 146 | 54,5 % | 58,2 % | +0,1 % |
+| 60–100 % | 89 | 68,3 % | 65,2 % | −10,5 % |
 
-Favoriterna är välkalibrerade, och i hela holdouten gav marknaden de starkaste favoriterna (modell 68 %) bara 61 %. Starka favoriter är ofta underspelade. Det är dem spikreglerna letar efter.
+Value-spel (`chans × stängningsodds` minst 1,05, 1,15 och 1,30) gav noll starter i den här holdouten. Skriptet skrev därför inga value-rader. Den tidigare texten om positiv value-avkastning och om att marknaden bara träffade 61 % av de starkaste favoriterna gäller inte den här körningen.
 
-> **Försiktighet.** Backtesten (`python scripts/train_mvp.py`) visar positiv avkastning för value-spel, men den bygger på stängningsodds i ofta små pooler, och den incheckade historiken saknar diskade hästar (punkt 2 ovan), vilket gör alla backtester för optimistiska. Ingen garanti. Spela för pengar du har råd att förlora.
+> **Försiktighet.** Avkastningen bygger på stängningsodds, ofta i små pooler, och är en övre gräns för vad tidigare odds hade gett. Fönstret 2025-11-06–2026-11-05 innehåller diskade hästar; de 5 659 äldre raderna gör det inte. Ingen garanti och ingen utlovad vinst.
 
 ## Spikar, value och system
 
