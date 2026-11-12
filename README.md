@@ -266,6 +266,28 @@ I vårt CSV mappas “robot-/startliste-automation” till fält som redan finns
 
 ---
 
+## Råarkiv
+
+Varje svar från ATG sparas komprimerat i `data/raw/` (gitignorerat), även fält som modellen inte använder i dag:
+
+```
+data/raw/calendar/2026/11/2026-11-07.json.gz
+data/raw/races/2026/11/2026-11-07_9_5.json.gz
+data/raw/starts/2026/11/2026-11-07_9_5_3.json.gz
+data/raw/games/2026/11/V85_2026-11-07_9_5/20261107T093000Z.json.gz   # en ögonblicksbild per hämtning
+data/raw/horses/771801.json.gz
+```
+
+Omgångar sparas med tidsstämpel eftersom odds och streck ändras fram till start. Får parsern nya fält byggs historiken om från arkivet på några minuter, utan ATG-anrop:
+
+```bash
+python scripts/fetch_atg_sample.py --from-raw                 # allt i arkivet
+python scripts/fetch_atg_sample.py --from-raw --from-date 2026-01-01
+TRAV_RAW_ARCHIVE=0 python scripts/predict_live.py             # stäng av arkivet
+```
+
+Ett år blir uppskattningsvis 50–100 MB. Data som hämtades före november 2026 finns inte i arkivet.
+
 ## Modellen i korthet
 
 - **Grundmodell:** `HistGradientBoostingClassifier` på 26 features utan aktuella odds: form (oplacerad = 0), segerandel senaste starter, galopp-/oplaceringsandel, vila, starter senaste 90 dagar, distansform, tränar-/kuskbyte, spår, fält, distans, auto/volt, bana, ålder, kön, karriär- och årsstatistik, skor/vagn. Nyare starter väger mer (halveringstid 180 dagar).

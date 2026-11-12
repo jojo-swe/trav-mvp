@@ -27,6 +27,8 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 
 ## Nästa steg
 
+- Råarkivet fylls från nästa hämtning. Kör `fetch_atg_sample.py --update` regelbundet så att arkiv och historik växer.
+
 - Användaren laddar själv upp en ATG-fil en gång på atg.se/spel/reducerat → lämna fil och bekräftar att den tas emot. Agenten har bara skrivit filerna lokalt under `data/live/` (gitignorerat) och inte laddat upp dem.
 - Live-valideringen 2026-11-06 är körd på den här branchen. Prompten ligger kvar i `docs/agent-prompts/grok-live-validering.md`.
 - `cursor/*`-brancherna: allt innehåll finns redan i `main` via tidigare squash-merge (PR #3–#5).
@@ -65,3 +67,4 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | 2026-11-04 | Claude (Claude Code) | PR #6: databuggar, Benter-blandning, spikar/value/system, reducering, alla spelformer, ATG-fil, tillägg, GUI, Telegram/Slack, driftsättning. |
 | 2026-11-06 | Claude (Claude Code) | Kontrollerade brancher (inget kvar att merga), uppdaterade HANDOVER.md och lade till prompt för live-validering. |
 | 2026-11-06 | Grok | Live-validering: pytest 62 passed, årshämtning exit 0, omträning, V85-analys och enskilt lopp, fem XML giltiga, selektorer sedda i renderad sida. PR #9, ingen merge. |
+| 2026-11-12 | Claude (Claude Code) | Mergade PR #9 och #10 efter verifiering. Råarkiv i `data/raw/` och `--from-raw` (PR #11). |

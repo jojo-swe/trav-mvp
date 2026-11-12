@@ -2,6 +2,9 @@
 
 ## Opublicerat
 
+### Råarkiv
+- Varje ATG-svar sparas komprimerat och sorterat i `data/raw/` (kalender, lopp, starter, hästar, omgångar med tidsstämpel). `fetch_atg_sample.py --from-raw` bygger historiken från arkivet utan nätanrop. `TRAV_RAW_ARCHIVE=0` stänger av det.
+
 ### Tips och data
 - Oplacerad, galopp och diskad (placering 0) räknas som 0 i form och distansform i stället för att hoppas över. Nya features: segerandel och oplaceringsandel senaste fem, dagar sedan senaste start, starter senaste 90 dagarna, auto/volt.
 - Historikfeatures räknas om från CSV:n vid varje träning, så träning och live använder samma kod.
