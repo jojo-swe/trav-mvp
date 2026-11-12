@@ -12,7 +12,9 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import http.client
+import os
 import json
 import math
 import sys
@@ -142,7 +144,9 @@ def get(path: str, retries: int = 4):
         status = response.status
         if status == 200:
             try:
-                return json.loads(body.decode("utf-8"))
+                payload = json.loads(body.decode("utf-8"))
+                archive_raw(rel, body)
+                return payload
             except json.JSONDecodeError as exc:
                 _drop_connection()
                 last_error = exc
@@ -162,6 +166,118 @@ def get(path: str, retries: int = 4):
     if last_error:
         raise last_error
     raise urllib.error.URLError(f"GET misslyckades: {rel}")
+
+
+RAW_DIR = ROOT / "data" / "raw"
+
+
+def raw_archive_enabled() -> bool:
+    return os.environ.get("TRAV_RAW_ARCHIVE", "1").strip().lower() not in {"0", "false", "no", "nej"}
+
+
+def raw_path(rel: str, now: datetime | None = None) -> Path | None:
+    """Var ett API-svar sparas i råarkivet, sorterat på typ och datum.
+
+    calendar/day/2026-11-07       -> raw/calendar/2026/11/2026-11-07.json.gz
+    races/2026-11-07_9_5          -> raw/races/2026/11/2026-11-07_9_5.json.gz
+    races/2026-11-07_9_5/start/3  -> raw/starts/2026/11/2026-11-07_9_5_3.json.gz
+    games/V85_2026-11-07_9_5      -> raw/games/2026/11/V85_2026-11-07_9_5/<UTC-tid>.json.gz
+    horses/771801                 -> raw/horses/771801.json.gz
+
+    Omgångar sparas som ögonblicksbilder med tid, eftersom odds och streck
+    ändras fram till start. Övrigt skrivs över med senaste svaret.
+    """
+    parts = [p for p in rel.split("?")[0].strip("/").split("/") if p]
+    if not parts:
+        return None
+    safe = [p.replace("..", "_").replace("\\", "_") for p in parts]
+
+    def ym(text: str) -> tuple[str, str]:
+        day = ""
+        for token in text.split("_"):
+            if len(token) == 10 and token[4] == "-" and token[7] == "-":
+                day = token
+                break
+        return (day[:4], day[5:7]) if day else ("okant", "okant")
+
+    kind = safe[0]
+    if kind == "calendar" and len(safe) >= 3:
+        y, m = ym(safe[2])
+        return RAW_DIR / "calendar" / y / m / f"{safe[2]}.json.gz"
+    if kind == "races" and len(safe) >= 4 and safe[2] == "start":
+        y, m = ym(safe[1])
+        return RAW_DIR / "starts" / y / m / f"{safe[1]}_{safe[3]}.json.gz"
+    if kind == "races" and len(safe) >= 2:
+        y, m = ym(safe[1])
+        return RAW_DIR / "races" / y / m / f"{safe[1]}.json.gz"
+    if kind == "games" and len(safe) >= 2:
+        y, m = ym(safe[1])
+        stamp = (now or datetime.utcnow()).strftime("%Y%m%dT%H%M%SZ")
+        return RAW_DIR / "games" / y / m / safe[1] / f"{stamp}.json.gz"
+    if kind == "horses" and len(safe) >= 2:
+        return RAW_DIR / "horses" / f"{safe[1]}.json.gz"
+    return RAW_DIR / "other" / ("_".join(safe) + ".json.gz")
+
+
+def archive_raw(rel: str, body: bytes) -> None:
+    """Spara originalsvaret komprimerat. Ett fel här får aldrig stoppa hämtningen."""
+    if not raw_archive_enabled():
+        return
+    try:
+        target = raw_path(rel)
+        if target is None:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        with gzip.open(tmp, "wb", compresslevel=6) as handle:
+            handle.write(body)
+        tmp.replace(target)
+    except OSError as exc:
+        print(f"  råarkiv: kunde inte spara {rel}: {exc}", flush=True)
+
+
+def read_raw(path: Path):
+    with gzip.open(path, "rb") as handle:
+        return json.loads(handle.read().decode("utf-8"))
+
+
+def rebuild_from_raw(start: date | None = None, end: date | None = None) -> int:
+    """Bygg starter-rader från arkiverade lopp, utan nätanrop.
+
+    Lägger till lopp som saknas i checkpointen och bygger sedan CSV:n.
+    Används när parsern fått nya fält: historiken byggs om på minuter.
+    """
+    done = _read_ids(DONE_RACES)
+    seen = _read_ids(SEEN_HORSES)
+    added = 0
+    files = sorted((RAW_DIR / "races").glob("*/*/*.json.gz"))
+    for path in files:
+        race_id = path.name[: -len(".json.gz")]
+        day = race_id[:10]
+        if start and day < start.isoformat():
+            continue
+        if end and day > end.isoformat():
+            continue
+        if race_id in done:
+            continue
+        try:
+            race = read_raw(path)
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"  råarkiv: hoppar över {path.name}: {exc}", flush=True)
+            continue
+        if (race.get("sport") or "trot") != "trot":
+            continue
+        if (race.get("status") or "").lower() in {"cancelled", "deleted", "abandoned", "upcoming", "scheduled"}:
+            continue
+        rows = rows_from_race(race)
+        append_history_rows(rows)
+        _remember_horses(rows, seen)
+        done.add(race_id)
+        _append_id(DONE_RACES, race_id)
+        added += len(rows)
+    print(f"råarkiv: {len(files)} lopp i arkivet, {added} nya rader", flush=True)
+    finalize_history()
+    return added
 
 
 def distance_class(dist):
@@ -1332,6 +1448,11 @@ def expand_main(argv: list[str]) -> int:
         help="Omgång vars startande hästar styr kompletteringen, t.ex. V85_2026-10-10_5_6.",
     )
     parser.add_argument(
+        "--from-raw",
+        action="store_true",
+        help="Bygg historiken från råarkivet i data/raw/ utan nätanrop.",
+    )
+    parser.add_argument(
         "--update",
         action="store_true",
         help="Hämta bara dagarna efter sista datum i data/atg_starters.csv fram till igår.",
@@ -1347,6 +1468,12 @@ def expand_main(argv: list[str]) -> int:
         help="Hämta inte häst-endpoints för hästar som saknar distansform.",
     )
     args = parser.parse_args(argv)
+    if args.from_raw:
+        rebuild_from_raw(
+            parse_cli_date(args.from_date) if args.from_date else None,
+            parse_cli_date(args.to_date) if args.to_date else None,
+        )
+        return 0
     if args.finalize_only:
         finalize_history()
         return 0
@@ -1412,7 +1539,7 @@ def expand_main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     try:
-        if any(flag in sys.argv for flag in ("--expand", "--finalize-only", "--update")):
+        if any(flag in sys.argv for flag in ("--expand", "--finalize-only", "--update", "--from-raw")):
             raise SystemExit(expand_main(sys.argv[1:]))
         main()
     except KeyboardInterrupt:
