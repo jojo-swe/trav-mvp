@@ -68,6 +68,29 @@ class ArchiveTest(unittest.TestCase):
             f.archive_raw("races/2026-11-08_9_5", body)
         self.assertFalse((self.tmp / "raw/races/2026/11/2026-11-08_9_5.json.gz").exists())
 
+    def test_archive_drops_owner_breeder_and_birth(self):
+        payload = {
+            "id": "2026-11-07_9_5",
+            "horse": {
+                "name": "A",
+                "owner": {"id": 1, "name": "Org AB"},
+                "breeder": {"id": 2, "name": "Team HB", "location": "Ort"},
+                "trainer": {"firstName": "Ada", "lastName": "L", "birth": 1954},
+            },
+            "driver": {"firstName": "Bo", "lastName": "K", "birth": 1977},
+        }
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        f.archive_raw("races/2026-11-07_9_5", body)
+        path = self.tmp / "raw/races/2026/11/2026-11-07_9_5.json.gz"
+        stored = json.loads(gzip.decompress(path.read_bytes()))
+        self.assertEqual(stored["horse"]["trainer"]["firstName"], "Ada")
+        self.assertEqual(stored["horse"]["trainer"]["lastName"], "L")
+        self.assertEqual(stored["driver"]["firstName"], "Bo")
+        self.assertNotIn("owner", stored["horse"])
+        self.assertNotIn("breeder", stored["horse"])
+        self.assertNotIn("birth", stored["horse"]["trainer"])
+        self.assertNotIn("birth", stored["driver"])
+
     def test_get_archives_successful_responses(self):
         body = b'{"ok": true}'
 

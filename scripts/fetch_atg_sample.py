@@ -146,7 +146,7 @@ def get(path: str, retries: int = 4):
             try:
                 payload = json.loads(body.decode("utf-8"))
                 archive_raw(rel, body)
-                return payload
+                return drop_person_fields(payload)
             except json.JSONDecodeError as exc:
                 _drop_connection()
                 last_error = exc
@@ -219,8 +219,43 @@ def raw_path(rel: str, now: datetime | None = None) -> Path | None:
     return RAW_DIR / "other" / ("_".join(safe) + ".json.gz")
 
 
+_PERSON_FIELDS = frozenset({"owner", "breeder", "birth"})
+
+
+def drop_person_fields(value):
+    """Ta bort ägare, uppfödare och födelseår. Tränar- och kusknamn blir kvar.
+
+    Objekten har ingen typ som skiljer organisation från privatperson, så
+    hela owner- och breeder-fälten tas bort.
+    """
+    if isinstance(value, dict):
+        return {
+            key: drop_person_fields(item)
+            for key, item in value.items()
+            if key not in _PERSON_FIELDS
+        }
+    if isinstance(value, list):
+        return [drop_person_fields(item) for item in value]
+    return value
+
+
+def _without_person_fields(body: bytes) -> bytes:
+    """Returnera samma bytes om inget personfält fanns, annars kompakt JSON."""
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return body
+    cleaned = drop_person_fields(payload)
+    if cleaned == payload:
+        return body
+    return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def archive_raw(rel: str, body: bytes) -> None:
-    """Spara originalsvaret komprimerat. Ett fel här får aldrig stoppa hämtningen."""
+    """Spara svaret komprimerat, utan ägare, uppfödare och födelseår.
+
+    Ett fel här får aldrig stoppa hämtningen.
+    """
     if not raw_archive_enabled():
         return
     try:
@@ -230,7 +265,7 @@ def archive_raw(rel: str, body: bytes) -> None:
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".tmp")
         with gzip.open(tmp, "wb", compresslevel=6) as handle:
-            handle.write(body)
+            handle.write(_without_person_fields(body))
         tmp.replace(target)
     except OSError as exc:
         print(f"  råarkiv: kunde inte spara {rel}: {exc}", flush=True)
@@ -836,7 +871,10 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 
 def write_json(path: Path, payload) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    path.write_text(
+        json.dumps(drop_person_fields(payload), ensure_ascii=False),
+        encoding="utf-8",
+    )
 
 
 def pick_sample_game(calendar: dict) -> tuple[str | None, str | None]:
