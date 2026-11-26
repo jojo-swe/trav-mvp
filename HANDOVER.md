@@ -24,6 +24,7 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | Cursor | `cursor/live-vgame-predict-03e9` | branch utan PR, senaste commit 2026-10-07 | Add a live V75/V85 fetch and suggested row. |
 | Cursor | `cursor/add-trav-mvp-files-d3c5` | branch utan PR, senaste commit 2026-10-07 | Add a Streamlit GUI for Trav MVP results. |
 | Grok | `agent/grok/live-validering` | PR #9 öppen, inte mergad | Ett års ATG-historik, omträning, analys, XML- och selektorkontroll. |
+| Grok | `agent/grok/strip-ato-person-data` | PR #13, inte mergad | Tar bort owner, breeder och birth ur ATG-JSON i trädet. Ingen historikomskrivning. |
 
 ## Nästa steg
 
@@ -68,3 +69,4 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | 2026-11-06 | Claude (Claude Code) | Kontrollerade brancher (inget kvar att merga), uppdaterade HANDOVER.md och lade till prompt för live-validering. |
 | 2026-11-06 | Grok | Live-validering: pytest 62 passed, årshämtning exit 0, omträning, V85-analys och enskilt lopp, fem XML giltiga, selektorer sedda i renderad sida. PR #9, ingen merge. |
 | 2026-11-12 | Claude (Claude Code) | Mergade PR #9 och #10 efter verifiering. Råarkiv i `data/raw/` och `--from-raw` (PR #11). |
+| 2026-11-26 | Grok | Tog bort owner, breeder och födelseår ur sparade ATG-JSON-filer och ur kommande hämtningar. Ingen historikomskrivning. |

@@ -268,7 +268,7 @@ I vårt CSV mappas “robot-/startliste-automation” till fält som redan finns
 
 ## Råarkiv
 
-Varje svar från ATG sparas komprimerat i `data/raw/` (gitignorerat), även fält som modellen inte använder i dag:
+Varje svar från ATG sparas komprimerat i `data/raw/` (gitignorerat), även fält som modellen inte använder i dag. Ägare, uppfödare och födelseår tas bort innan sparning; tränar- och kusknamn behålls.
 
 ```
 data/raw/calendar/2026/11/2026-11-07.json.gz
