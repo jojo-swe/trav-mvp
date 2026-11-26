@@ -24,7 +24,7 @@ Projekt: Personligt forskningsprojekt: historisk svensk travdata → vinstsannol
 | Cursor | `cursor/live-vgame-predict-03e9` | branch utan PR, senaste commit 2026-10-07 | Add a live V75/V85 fetch and suggested row. |
 | Cursor | `cursor/add-trav-mvp-files-d3c5` | branch utan PR, senaste commit 2026-10-07 | Add a Streamlit GUI for Trav MVP results. |
 | Grok | `agent/grok/live-validering` | PR #9 öppen, inte mergad | Ett års ATG-historik, omträning, analys, XML- och selektorkontroll. |
-| Grok | `agent/grok/strip-ato-person-data` | PR, inte mergad | Tar bort owner, breeder och birth ur ATG-JSON i trädet. Ingen historikomskrivning. |
+| Grok | `agent/grok/strip-ato-person-data` | PR #13, inte mergad | Tar bort owner, breeder och birth ur ATG-JSON i trädet. Ingen historikomskrivning. |
 
 ## Nästa steg
 
